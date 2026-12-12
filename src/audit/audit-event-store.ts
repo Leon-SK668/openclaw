@@ -1,205 +1,425 @@
 /** SQLite persistence and stable cursor queries for metadata-only audit events. */
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
-import type { Insertable, Selectable } from "kysely";
+import { AUDIT_ACTIVITY_MESSAGE_KIND } from "../../packages/gateway-protocol/src/schema/audit-activity.js";
 import {
   executeSqliteQuerySync,
   executeSqliteQueryTakeFirstSync,
   getNodeSqliteKysely,
 } from "../infra/kysely-sync.js";
+import { isPostgresSqlConnection, type EngineConnection } from "../infra/sql-connection.js";
 import { normalizeSqliteNumber } from "../infra/sqlite-number.js";
+import { stageSqliteTransactionState } from "../infra/sqlite-post-commit.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
 import {
-  openOpenClawStateDatabase,
   runOpenClawStateWriteTransaction,
+  type OpenClawStateDatabase,
   type OpenClawStateDatabaseOptions,
 } from "../state/openclaw-state-db.js";
-import type {
-  AuditEventInput,
-  AuditEventListFilters,
-  AuditEventListPage,
-  AuditEventRecord,
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import { getAuditEventQueries, type AuditEventInsert } from "./audit-event-queries.js";
+import { parseAgentRunRow, rowToAuditEvent } from "./audit-event-row.js";
+import {
+  AUDIT_EVENT_SCHEMA_VERSION,
+  type AgentRunFinishedAuditEventInput,
+  type AgentRunStartedAuditEventInput,
+  type AuditEventInput,
+  type AuditEventListQuery,
+  type AuditEventListPage,
+  type AuditEventRecord,
+  type MessageAuditEventInput,
 } from "./audit-event-types.js";
+import {
+  clearAuditIdentityKeyCacheForDatabase,
+  loadOrCreateAuditIdentityKey,
+  pseudonymizeAuditIdentity,
+} from "./audit-identity.js";
+import {
+  ensureTerminalMessageExecutionBindingSchema,
+  planMessageExecutionBinding,
+  recordConfirmedTerminalMessageExecutionBinding,
+} from "./message-execution-binding.js";
 
-type AuditEventsTable = OpenClawStateKyselyDatabase["audit_events"];
 type AuditDatabase = Pick<OpenClawStateKyselyDatabase, "audit_events">;
-type AuditEventRow = Selectable<AuditEventsTable>;
 
-const AUDIT_EVENT_RETENTION_MS = 30 * 24 * 60 * 60_000;
+export const AUDIT_EVENT_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const AUDIT_EVENT_MAX_ROWS = 100_000;
+const AUDIT_EVENT_PRUNE_BATCH_ROWS = 1_024;
+// The single audit writer owns one DB handle. Maintenance and rollback drop
+// these facts; ordinary inserts need neither a row scan nor an empty expiry DELETE.
+const auditEventRetention = new WeakMap<
+  EngineConnection,
+  { rowCount: number; nextExpiryAt: number; nextSequence: number }
+>();
 
-function getAuditKysely(db: DatabaseSync) {
-  return getNodeSqliteKysely<AuditDatabase>(db);
-}
-
-function rowToAuditEvent(row: AuditEventRow): AuditEventRecord {
+function projectMessageIdentities(db: EngineConnection, input: MessageAuditEventInput) {
+  const identity = loadOrCreateAuditIdentityKey(db);
+  const conversationId =
+    input.conversationId ?? (input.direction === "outbound" ? input.targetId : undefined);
+  const ref = (
+    kind: Parameters<typeof pseudonymizeAuditIdentity>[0]["kind"],
+    value: string | undefined,
+  ) =>
+    pseudonymizeAuditIdentity({
+      identity,
+      kind,
+      channel: input.channel,
+      ...(kind !== "account" && input.accountId !== undefined
+        ? { accountId: input.accountId }
+        : {}),
+      ...(kind === "message" && conversationId !== undefined ? { conversationId } : {}),
+      value,
+    });
   return {
-    sequence: normalizeSqliteNumber(row.sequence) ?? 0,
-    eventId: row.event_id,
-    sourceSequence: normalizeSqliteNumber(row.source_sequence) ?? 0,
-    occurredAt: normalizeSqliteNumber(row.occurred_at) ?? 0,
-    kind: row.kind as AuditEventRecord["kind"],
-    action: row.action as AuditEventRecord["action"],
-    status: row.status as AuditEventRecord["status"],
-    ...(row.error_code
-      ? { errorCode: row.error_code as NonNullable<AuditEventRecord["errorCode"]> }
-      : {}),
-    actorType: row.actor_type as AuditEventRecord["actorType"],
-    actorId: row.actor_id,
-    agentId: row.agent_id,
-    ...(row.session_key ? { sessionKey: row.session_key } : {}),
-    ...(row.session_id ? { sessionId: row.session_id } : {}),
-    runId: row.run_id,
-    ...(row.tool_call_id ? { toolCallId: row.tool_call_id } : {}),
-    ...(row.tool_name ? { toolName: row.tool_name } : {}),
-    redaction: "metadata_only",
+    actorId: input.actorType === "channel_sender" ? ref("actor", input.actorId) : input.actorId,
+    accountRef: ref("account", input.accountId),
+    conversationRef: ref("conversation", conversationId),
+    messageRef: ref("message", input.messageId),
+    targetRef: ref("target", input.targetId),
   };
 }
 
-function bindAuditEvent(input: AuditEventInput): Insertable<AuditEventsTable> {
+function bindAuditEvent(db: EngineConnection, input: AuditEventInput, eventId: string) {
+  const message =
+    input.kind === AUDIT_ACTIVITY_MESSAGE_KIND ? projectMessageIdentities(db, input) : undefined;
   return {
-    event_id: randomUUID(),
-    source_id: `${input.runId}:${input.sourceSequence}:${input.occurredAt}:${input.action}`,
+    event_id: eventId,
+    source_id: input.sourceId,
     source_sequence: input.sourceSequence,
+    schema_version: AUDIT_EVENT_SCHEMA_VERSION,
     occurred_at: input.occurredAt,
     kind: input.kind,
     action: input.action,
     status: input.status,
     error_code: input.errorCode ?? null,
     actor_type: input.actorType,
-    actor_id: input.actorId,
-    agent_id: input.agentId,
-    session_key: input.sessionKey ?? null,
-    session_id: input.sessionId ?? null,
-    run_id: input.runId,
-    tool_call_id: input.toolCallId ?? null,
-    tool_name: input.toolName ?? null,
+    actor_id: message?.actorId ?? input.actorId,
+    agent_id: input.agentId ?? null,
+    session_key: input.kind === AUDIT_ACTIVITY_MESSAGE_KIND ? null : (input.sessionKey ?? null),
+    session_id: input.kind === AUDIT_ACTIVITY_MESSAGE_KIND ? null : (input.sessionId ?? null),
+    run_id: input.runId ?? null,
+    tool_call_id: input.kind === "tool_action" ? (input.toolCallId ?? null) : null,
+    tool_name: input.kind === "tool_action" ? input.toolName : null,
+    direction: input.kind === AUDIT_ACTIVITY_MESSAGE_KIND ? input.direction : null,
+    channel: input.kind === AUDIT_ACTIVITY_MESSAGE_KIND ? input.channel : null,
+    conversation_kind: input.kind === "message" ? input.conversationKind : null,
+    message_outcome: input.kind === "message" ? input.outcome : null,
+    reason_code: input.kind === "message" ? (input.reasonCode ?? null) : null,
+    delivery_kind: input.kind === "message" ? (input.deliveryKind ?? null) : null,
+    failure_stage: input.kind === "message" ? (input.failureStage ?? null) : null,
+    duration_ms: input.kind === "message" ? (input.durationMs ?? null) : null,
+    result_count: input.kind === "message" ? (input.resultCount ?? null) : null,
+    account_ref: message?.accountRef ?? null,
+    conversation_ref: message?.conversationRef ?? null,
+    message_ref: message?.messageRef ?? null,
+    target_ref: message?.targetRef ?? null,
+  } satisfies AuditEventInsert;
+}
+
+function readAuditEventRetention(db: EngineConnection) {
+  const row = executeSqliteQueryTakeFirstSync(
+    db,
+    getNodeSqliteKysely<AuditDatabase>(db)
+      .selectFrom("audit_events")
+      .select((expression) => [
+        expression.fn.countAll<number>().as("count"),
+        expression.fn.min<number>("occurred_at").as("oldest"),
+      ]),
+  );
+  return {
+    rowCount: normalizeSqliteNumber(row?.count ?? null) ?? 0,
+    nextExpiryAt:
+      (normalizeSqliteNumber(row?.oldest ?? null) ?? Number.POSITIVE_INFINITY) +
+      AUDIT_EVENT_RETENTION_MS,
   };
 }
 
-function pruneAuditEventsAfterInsert(db: DatabaseSync, now: number): void {
-  const kysely = getAuditKysely(db);
-  executeSqliteQuerySync(
+function deleteExpiredAuditEvents(db: EngineConnection, now: number) {
+  const kysely = getNodeSqliteKysely<AuditDatabase>(db);
+  const expiredSequences = kysely
+    .selectFrom("audit_events")
+    .select("sequence")
+    .where("occurred_at", "<", now - AUDIT_EVENT_RETENTION_MS)
+    .orderBy("occurred_at", "asc")
+    .orderBy("sequence", "asc")
+    .limit(AUDIT_EVENT_PRUNE_BATCH_ROWS);
+  return executeSqliteQuerySync(
     db,
-    kysely.deleteFrom("audit_events").where("occurred_at", "<", now - AUDIT_EVENT_RETENTION_MS),
+    kysely.deleteFrom("audit_events").where("sequence", "in", expiredSequences),
   );
-  const overflowRow = executeSqliteQueryTakeFirstSync(
-    db,
-    kysely
+}
+
+function pruneAfterInsert(
+  db: EngineConnection,
+  now: number,
+  at: number,
+  insertedCount: number,
+  nextSequence: number,
+): void {
+  const kysely = getNodeSqliteKysely<AuditDatabase>(db);
+  const cached = auditEventRetention.get(db);
+  let retention = cached
+    ? {
+        rowCount: cached.rowCount + insertedCount,
+        nextExpiryAt: Math.min(cached.nextExpiryAt, at + AUDIT_EVENT_RETENTION_MS),
+      }
+    : readAuditEventRetention(db);
+  let pruned = false;
+  if (retention.nextExpiryAt < now) {
+    const expired = deleteExpiredAuditEvents(db, now);
+    retention.rowCount = Math.max(0, retention.rowCount - Number(expired.numAffectedRows ?? 0n));
+    pruned = true;
+  }
+  if (retention.rowCount > AUDIT_EVENT_MAX_ROWS) {
+    const rowCount =
+      normalizeSqliteNumber(
+        executeSqliteQueryTakeFirstSync(
+          db,
+          kysely.selectFrom("audit_events").select((eb) => eb.fn.countAll<number>().as("count")),
+        )?.count ?? null,
+      ) ?? 0;
+    const overflowIds = kysely
       .selectFrom("audit_events")
       .select("sequence")
-      .orderBy("sequence", "desc")
-      .offset(AUDIT_EVENT_MAX_ROWS)
-      .limit(1),
-  );
-  const sequenceCutoff = overflowRow ? normalizeSqliteNumber(overflowRow.sequence) : undefined;
-  if (sequenceCutoff !== undefined) {
-    executeSqliteQuerySync(
+      .orderBy("sequence", "asc")
+      .limit(Math.max(0, rowCount - (AUDIT_EVENT_MAX_ROWS - AUDIT_EVENT_PRUNE_BATCH_ROWS)));
+    const overflow = executeSqliteQuerySync(
       db,
-      kysely.deleteFrom("audit_events").where("sequence", "<=", sequenceCutoff),
+      kysely.deleteFrom("audit_events").where("sequence", "in", overflowIds),
     );
+    const deleted = Number(overflow.numAffectedRows ?? 0n);
+    if (deleted > 0) {
+      retention.rowCount = Math.max(0, retention.rowCount - deleted);
+      pruned = true;
+    } else {
+      retention = readAuditEventRetention(db);
+      pruned = false;
+    }
   }
+  if (pruned) {
+    const oldest = executeSqliteQueryTakeFirstSync(
+      db,
+      kysely
+        .selectFrom("audit_events")
+        .select((expression) => expression.fn.min("occurred_at").as("oldest")),
+    );
+    retention.nextExpiryAt =
+      (normalizeSqliteNumber(oldest?.oldest ?? null) ?? Number.POSITIVE_INFINITY) +
+      AUDIT_EVENT_RETENTION_MS;
+  }
+  stageSqliteTransactionState(db, {
+    commit: () => {},
+    rollback: () => auditEventRetention.delete(db),
+    invalidate: () => auditEventRetention.delete(db),
+  });
+  auditEventRetention.set(db, { ...retention, nextSequence });
+}
+
+function getAuditSingleStatementRetention(
+  db: EngineConnection,
+  now: number,
+  at: number,
+  count: 1 | 2,
+  inPlainBatch = false,
+) {
+  const retention = auditEventRetention.get(db);
+  return (!db.isTransaction || inPlainBatch) &&
+    !isPostgresSqlConnection(db) &&
+    retention &&
+    retention.rowCount + count <= AUDIT_EVENT_MAX_ROWS &&
+    retention.nextExpiryAt >= now &&
+    at + AUDIT_EVENT_RETENTION_MS >= now &&
+    Number.isSafeInteger(retention.nextSequence + (count - 1))
+    ? retention
+    : undefined;
+}
+
+function parseInsertedAuditSequence(value: string): number {
+  const sequence = Number(value);
+  if (!Number.isSafeInteger(sequence) || sequence < 1) {
+    throw new Error("audit event sequence is outside the supported integer range");
+  }
+  return sequence;
 }
 
 /** Persist one projected event idempotently and prune fixed retention bounds. */
-export function recordAuditEvent(
+export function recordAuditEventInDatabase(
   input: AuditEventInput,
-  options: OpenClawStateDatabaseOptions = {},
+  options: OpenClawStateDatabaseOptions & { database: OpenClawStateDatabase },
+  eventId: string = randomUUID(),
+  inPlainBatch = false,
 ): AuditEventRecord | undefined {
-  return runOpenClawStateWriteTransaction(({ db }) => {
-    const insert = executeSqliteQuerySync(
-      db,
-      getAuditKysely(db)
-        .insertInto("audit_events")
-        .values(bindAuditEvent(input))
-        .onConflict((conflict) => conflict.column("source_id").doNothing()),
-    );
-    const insertedSequence = insert.insertId ? Number(insert.insertId) : undefined;
-    if (insertedSequence === undefined) {
-      return undefined;
+  const executionToken =
+    input.kind === "message" && input.direction === "outbound"
+      ? planMessageExecutionBinding(input.executionIdentityToken, input.runId)
+      : undefined;
+  if (executionToken) {
+    ensureTerminalMessageExecutionBindingSchema(options);
+  }
+  const { db } = options.database;
+  try {
+    const retention =
+      input.kind !== "message"
+        ? getAuditSingleStatementRetention(db, Date.now(), input.occurredAt, 1, inPlainBatch)
+        : undefined;
+    if (retention) {
+      const values = bindAuditEvent(db, input, eventId);
+      // Validate the complete result before the statement; even a duplicate
+      // source consumes an AUTOINCREMENT sequence.
+      const record = rowToAuditEvent({ ...values, sequence: retention.nextSequence });
+      const queries = getAuditEventQueries(db);
+      // The batch owns admission and commit. SQLite ABORT undoes this complete
+      // statement; retention and terminal bindings never enter this path.
+      const inserted = inPlainBatch
+        ? queries.insert(values)
+        : runOpenClawStateWriteTransaction(() => queries.insert(values), options, {
+            singleStatement: true,
+          });
+      if (inPlainBatch) {
+        stageSqliteTransactionState(db, {
+          commit: () => {},
+          rollback: () => auditEventRetention.delete(db),
+          invalidate: () => auditEventRetention.delete(db),
+        });
+      }
+      retention.nextSequence += 1;
+      if (inserted) {
+        retention.rowCount += 1;
+        retention.nextExpiryAt = Math.min(
+          retention.nextExpiryAt,
+          input.occurredAt + AUDIT_EVENT_RETENTION_MS,
+        );
+      }
+      return inserted ? record : undefined;
     }
-    pruneAuditEventsAfterInsert(db, Date.now());
-    const row = executeSqliteQueryTakeFirstSync(
-      db,
-      getAuditKysely(db)
-        .selectFrom("audit_events")
-        .selectAll()
-        .where("sequence", "=", insertedSequence),
-    );
-    return row ? rowToAuditEvent(row) : undefined;
-  }, options);
+    return runOpenClawStateWriteTransaction(() => {
+      // Read losslessly so Node's rowid decoding cannot preempt the safe-integer guard.
+      const values = bindAuditEvent(db, input, eventId);
+      const queries = getAuditEventQueries(db);
+      const insert = queries.insert(values);
+      if (insert === undefined) {
+        // Terminal bindings commit with the event, so a replay settles both rows.
+        auditEventRetention.delete(db);
+        return undefined;
+      }
+      const insertedSequence = parseInsertedAuditSequence(insert.sequence);
+      const now = Date.now();
+      pruneAfterInsert(db, now, values.occurred_at, 1, insertedSequence + 1);
+      // Current events cannot be removed by retention: sequence allocation puts
+      // them after every existing row. An expired replay may be pruned immediately.
+      const row =
+        values.occurred_at < now - AUDIT_EVENT_RETENTION_MS
+          ? queries.read(insertedSequence)
+          : { ...values, sequence: insertedSequence };
+      recordConfirmedTerminalMessageExecutionBinding(db, {
+        eventId: row?.event_id,
+        token: executionToken,
+      });
+      return row ? rowToAuditEvent(row) : undefined;
+    }, options);
+  } catch (error) {
+    auditEventRetention.delete(db);
+    clearAuditIdentityKeyCacheForDatabase(db);
+    throw error;
+  }
 }
 
-/** List newest-first records using a stable sequence cursor. */
-export function listAuditEvents(params: {
-  filters?: AuditEventListFilters;
-  cursor?: number;
-  limit: number;
-  now?: number;
-  database?: OpenClawStateDatabaseOptions;
-}): AuditEventListPage {
-  const { db } = openOpenClawStateDatabase(params.database);
-  const filters = params.filters ?? {};
-  const retainedAfter = (params.now ?? Date.now()) - AUDIT_EVENT_RETENTION_MS;
-  let query = getAuditKysely(db)
-    .selectFrom("audit_events")
-    .selectAll()
-    .where("occurred_at", ">=", retainedAfter);
-  if (params.cursor !== undefined) {
-    query = query.where("sequence", "<", params.cursor);
-  }
-  if (filters.agentId) {
-    query = query.where("agent_id", "=", filters.agentId);
-  }
-  if (filters.sessionKey) {
-    query = query.where("session_key", "=", filters.sessionKey);
-  }
-  if (filters.runId) {
-    query = query.where("run_id", "=", filters.runId);
-  }
-  if (filters.kind) {
-    query = query.where("kind", "=", filters.kind);
-  }
-  if (filters.status) {
-    query = query.where("status", "=", filters.status);
-  }
-  if (filters.after !== undefined) {
-    query = query.where("occurred_at", ">=", filters.after);
-  }
-  if (filters.before !== undefined) {
-    query = query.where("occurred_at", "<=", filters.before);
-  }
-  const rows = executeSqliteQuerySync(
-    db,
-    query.orderBy("sequence", "desc").limit(params.limit + 1),
-  ).rows;
-  const hasMore = rows.length > params.limit;
-  const pageRows = hasMore ? rows.slice(0, params.limit) : rows;
-  const events = pageRows.map(rowToAuditEvent);
-  return {
-    events,
-    ...(hasMore && events.length > 0 ? { nextCursor: events[events.length - 1]?.sequence } : {}),
-  };
-}
-
-/** Delete expired metadata during Gateway startup and periodic worker maintenance. */
-export function pruneExpiredAuditEvents(
-  params: {
-    now?: number;
-    database?: OpenClawStateDatabaseOptions;
-  } = {},
+/** Persist a completed run as one replay-safe insert and one retention pass. */
+export function recordAuditRunInDatabase(
+  start: AgentRunStartedAuditEventInput,
+  finish: AgentRunFinishedAuditEventInput,
+  options: OpenClawStateDatabaseOptions & { database: OpenClawStateDatabase },
+  eventIds: readonly [string, string],
 ): void {
-  runOpenClawStateWriteTransaction(({ db }) => {
-    executeSqliteQuerySync(
+  const { db } = options.database;
+  const values = [
+    bindAuditEvent(db, start, eventIds[0]),
+    bindAuditEvent(db, finish, eventIds[1]),
+  ] as const;
+  // Validate both inputs before their atomic INSERT; allocated sequences are checked below.
+  for (const value of values) {
+    parseAgentRunRow({ ...value, sequence: 1 });
+  }
+  const queries = getAuditEventQueries(db);
+  try {
+    const retention = getAuditSingleStatementRetention(
       db,
-      getAuditKysely(db)
-        .deleteFrom("audit_events")
-        .where("occurred_at", "<", (params.now ?? Date.now()) - AUDIT_EVENT_RETENTION_MS),
+      Date.now(),
+      Math.min(start.occurredAt, finish.occurredAt),
+      2,
     );
-  }, params.database);
+    if (retention) {
+      const { rows } = runOpenClawStateWriteTransaction(() => queries.insertRun(values), options, {
+        singleStatement: true,
+      });
+      // SQLite consumes a sequence for every attempt, including replay conflicts.
+      retention.nextSequence += 2;
+      retention.rowCount += rows.length;
+      retention.nextExpiryAt = Math.min(
+        retention.nextExpiryAt,
+        ...rows.map(
+          (row) =>
+            values[row.event_id === eventIds[0] ? 0 : 1].occurred_at + AUDIT_EVENT_RETENTION_MS,
+        ),
+      );
+      return;
+    }
+    return runOpenClawStateWriteTransaction(() => {
+      const { rows } = queries.insertRun(values);
+      if (rows.length === 0) {
+        auditEventRetention.delete(db);
+        return;
+      }
+      // RETURNING order is not a contract; stable event IDs identify each half.
+      const inserted = rows.map((row) => ({
+        values: row.event_id === eventIds[0] ? values[0] : values[1],
+        sequence: parseInsertedAuditSequence(row.sequence),
+      }));
+      const now = Date.now();
+      pruneAfterInsert(
+        db,
+        now,
+        Math.min(...inserted.map((row) => row.values.occurred_at)),
+        inserted.length,
+        // Both VALUES attempts consume a sequence, including either replay conflict.
+        Math.max(...inserted.map((row) => row.sequence + (row.values === values[0] ? 2 : 1))),
+      );
+    }, options);
+  } catch (error) {
+    auditEventRetention.delete(db);
+    throw error;
+  }
 }
 
-export const auditEventStoreLimits = {
-  maxRows: AUDIT_EVENT_MAX_ROWS,
-  retentionMs: AUDIT_EVENT_RETENTION_MS,
-} as const;
+/** List newest-first records using the shared state worker and a stable sequence cursor. */
+export async function listAuditEvents(
+  params: Omit<AuditEventListQuery, "now"> & {
+    now?: number;
+    database?: Pick<OpenClawStateDatabaseOptions, "path" | "env">;
+  },
+): Promise<AuditEventListPage> {
+  const input: AuditEventListQuery = {
+    limit: params.limit,
+    now: params.now ?? Date.now(),
+    ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
+    ...(params.filters ? { filters: { ...params.filters } } : {}),
+  };
+  const context = captureOpenClawStateWorkerContext(params.database);
+  const { executeOpenClawStateWorker } = await import("../state/openclaw-state-worker-store.js");
+  return executeOpenClawStateWorker(context, { type: "audit.events.list", input });
+}
+
+/** Delete one bounded batch during Gateway startup and periodic audit maintenance. */
+export function pruneExpiredAuditEventsInDatabase(params: {
+  now?: number;
+  database: OpenClawStateDatabaseOptions & { database: OpenClawStateDatabase };
+}): number {
+  return runOpenClawStateWriteTransaction(
+    ({ db }) => {
+      const deleted = deleteExpiredAuditEvents(db, params.now ?? Date.now());
+      auditEventRetention.delete(db);
+      return Number(deleted.numAffectedRows ?? 0n);
+    },
+    params.database,
+    { singleStatement: true },
+  );
+}

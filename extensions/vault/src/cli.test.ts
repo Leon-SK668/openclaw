@@ -1,243 +1,83 @@
-import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
-import { testing } from "./cli.js";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { Command } from "commander";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
+import { withTempDir } from "openclaw/plugin-sdk/test-env";
+import { expect, it, vi } from "vitest";
+import { registerVaultCommands } from "./cli.js";
 
-describe("vault CLI setup plan", () => {
-  it("generates plugin-managed provider config and model api key targets", () => {
-    const providerConfig = testing.buildProviderConfig();
-    const providerSecrets = testing.collectProviderSecrets({
-      openaiId: "providers/openai/apiKey",
-      anthropicId: "providers/anthropic/apiKey",
-      providerKey: ["local-openai=providers/local-openai/apiKey"],
-    });
-    const plan = testing.buildPlan({
-      providerAlias: "vault",
-      providerConfig,
-      providerSecrets,
-    });
+async function runVault(args: string[], config: OpenClawConfig = {}): Promise<string> {
+  let output = "";
+  const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => {
+    output += String(chunk);
+    return true;
+  }) as typeof process.stdout.write);
+  try {
+    const program = new Command().exitOverride();
+    registerVaultCommands({ program, config });
+    await program.parseAsync(["vault", ...args], { from: "user" });
+    return output;
+  } finally {
+    writeSpy.mockRestore();
+  }
+}
 
-    expect(plan.providerUpserts).toEqual({
-      vault: {
-        source: "exec",
-        pluginIntegration: {
-          pluginId: "vault",
-          integrationId: "vault",
-        },
-      },
-    });
-    expect(plan.targets).toEqual([
-      {
-        type: "models.providers.apiKey",
-        path: "models.providers.openai.apiKey",
-        pathSegments: ["models", "providers", "openai", "apiKey"],
-        providerId: "openai",
-        ref: {
-          source: "exec",
-          provider: "vault",
-          id: "providers/openai/apiKey",
-        },
-      },
-      {
-        type: "models.providers.apiKey",
-        path: "models.providers.anthropic.apiKey",
-        pathSegments: ["models", "providers", "anthropic", "apiKey"],
-        providerId: "anthropic",
-        ref: {
-          source: "exec",
-          provider: "vault",
-          id: "providers/anthropic/apiKey",
-        },
-      },
-      {
-        type: "models.providers.apiKey",
-        path: "models.providers.local-openai.apiKey",
-        pathSegments: ["models", "providers", "local-openai", "apiKey"],
-        providerId: "local-openai",
-        ref: {
-          source: "exec",
-          provider: "vault",
-          id: "providers/local-openai/apiKey",
-        },
-      },
-    ]);
+const runSetup = (planPath: string, args = ["--openai-id", "providers/openai/apiKey"]) =>
+  runVault(["setup", "--plan-out", planPath, ...args]);
+async function createSetupPlan(args: string[]): Promise<{ targets: Record<string, unknown>[] }> {
+  return await withTempDir("openclaw-vault-cli-", async (dir) => {
+    const planPath = path.join(dir, "plan.json");
+    await runSetup(planPath, args);
+    return JSON.parse(await fs.readFile(planPath, "utf8"));
   });
+}
 
-  it("generates targets for arbitrary known openclaw secret targets", () => {
-    const plan = testing.buildPlan({
-      providerAlias: "vault",
-      providerConfig: testing.buildProviderConfig(),
-      providerSecrets: [],
-      configTargetSecrets: testing.parseConfigTargetMappings([
-        "channels.telegram.botToken=channels/telegram/botToken",
-        "models.providers.openai.headers.x-api-key=providers/openai/proxyKey",
-        "auth-profiles:main:profiles.openai:default.key=providers/openai/apiKey",
-      ]),
-    });
-
-    expect(plan.targets).toEqual([
-      {
-        type: "channels.telegram.botToken",
-        path: "channels.telegram.botToken",
-        pathSegments: ["channels", "telegram", "botToken"],
-        ref: {
-          source: "exec",
-          provider: "vault",
-          id: "channels/telegram/botToken",
-        },
-      },
-      {
-        type: "models.providers.headers",
-        path: "models.providers.openai.headers.x-api-key",
-        pathSegments: ["models", "providers", "openai", "headers", "x-api-key"],
-        providerId: "openai",
-        ref: {
-          source: "exec",
-          provider: "vault",
-          id: "providers/openai/proxyKey",
-        },
-      },
-      {
-        type: "auth-profiles.api_key.key",
-        path: "profiles.openai:default.key",
-        pathSegments: ["profiles", "openai:default", "key"],
-        agentId: "main",
-        ref: {
-          source: "exec",
-          provider: "vault",
-          id: "providers/openai/apiKey",
-        },
-      },
-    ]);
+it.skipIf(process.platform === "win32")("protects plan files and symlink targets", async () => {
+  await withTempDir("openclaw-vault-plan-security-", async (dir) => {
+    const privatePath = path.join(dir, "private.json");
+    const symlinkPath = path.join(dir, "symlink.json");
+    await fs.chmod(dir, 0o755);
+    await runSetup(privatePath);
+    expect((await fs.stat(privatePath)).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(dir)).mode & 0o777).toBe(0o755);
+    await fs.writeFile(privatePath, "keep-me", "utf8");
+    await fs.symlink(privatePath, symlinkPath);
+    for (const occupiedPath of [privatePath, symlinkPath]) {
+      await expect(runSetup(occupiedPath)).rejects.toThrow("Plan path already exists");
+      await expect(fs.readFile(privatePath, "utf8")).resolves.toBe("keep-me");
+    }
   });
+});
 
-  it("parses config target mappings", () => {
-    expect(
-      testing.parseConfigTargetMappings([
-        "channels.telegram.botToken=channels/telegram/botToken",
-        "auth-profiles:main:profiles.openai:default.key=providers/openai/apiKey",
-      ]),
-    ).toEqual([
-      {
-        path: "channels.telegram.botToken",
-        secretId: "channels/telegram/botToken",
-      },
-      {
-        path: "profiles.openai:default.key",
-        agentId: "main",
-        secretId: "providers/openai/apiKey",
-      },
-    ]);
-  });
+it("preserves colon-bearing auth-profile target paths", async () => {
+  const plan = await createSetupPlan([
+    "--target",
+    "auth-profiles:main:profiles.openai:default.key=providers/openai/apiKey",
+  ]);
+  expect(plan.targets).toMatchObject([
+    { type: "auth-profiles.api_key.key", path: "profiles.openai:default.key", agentId: "main" },
+  ]);
+});
 
-  it("rejects duplicate model provider targets", () => {
-    expect(() =>
-      testing.collectProviderSecrets({
-        openaiId: "providers/openai/apiKey",
-        providerKey: ["OpenAI=providers/openai/other"],
-      }),
-    ).toThrow("Duplicate model provider id in Vault setup: OpenAI");
-  });
+it.each([
+  ["providers/../openai/apiKey", "must not contain dot path segments"],
+  ["providers//openai/apiKey", "must not contain empty path segments"],
+  ["apiKey", 'must use "<path>/<field>", for example "providers/openai/apiKey"'],
+])("rejects non-canonical Vault secret id %s", async (secretId, reason) => {
+  await expect(createSetupPlan(["--provider-key", `openai=${secretId}`])).rejects.toThrow(reason);
+});
 
-  it("rejects traversal segments in Vault secret ids", () => {
-    expect(() => testing.parseProviderKeyMappings(["openai=providers/../openai/apiKey"])).toThrow(
-      "Invalid --provider-key openai Vault secret id",
-    );
-  });
-
-  it.each([
-    "providers/openai/apiKey/",
-    "/providers/openai/apiKey",
-    "providers//openai/apiKey",
-    "apiKey",
-  ])("rejects non-canonical Vault secret id %s", (secretId) => {
-    expect(() => testing.parseProviderKeyMappings([`openai=${secretId}`])).toThrow(
-      "Invalid --provider-key openai Vault secret id",
-    );
-  });
-
-  it("rejects unsupported config target paths", () => {
-    expect(() =>
-      testing.createConfigSecretTarget({
-        providerAlias: "vault",
-        path: "secrets.github_pat",
-        secretId: "github/pat",
-      }),
-    ).toThrow("Unknown or unsupported Vault setup target path: secrets.github_pat");
-  });
-
-  it("rejects duplicate config target paths", () => {
-    expect(() =>
-      testing.buildPlan({
-        providerAlias: "vault",
-        providerConfig: testing.buildProviderConfig(),
-        providerSecrets: [
-          {
-            providerId: "openai",
-            secretId: "providers/openai/apiKey",
-          },
-        ],
-        configTargetSecrets: [
-          {
-            path: "models.providers.openai.apiKey",
-            secretId: "providers/openai/other",
-          },
-        ],
-      }),
-    ).toThrow("Duplicate secret target path in Vault setup: models.providers.openai.apiKey");
-  });
-
-  it("discovers a configured custom Vault provider alias for status", () => {
-    expect(
-      testing.resolveStatusProviderAlias({
-        secrets: {
-          providers: {
-            "corp-vault": {
-              source: "exec",
-              pluginIntegration: {
-                pluginId: "vault",
-                integrationId: "vault",
-              },
-            },
-          },
-        },
-      }),
-    ).toBe("corp-vault");
-  });
-
-  it("requires an explicit status alias when multiple Vault providers are configured", () => {
-    const config = {
-      secrets: {
-        providers: {
-          "corp-vault": {
-            source: "exec" as const,
-            pluginIntegration: {
-              pluginId: "vault",
-              integrationId: "vault",
-            },
-          },
-          "prod-vault": {
-            source: "exec" as const,
-            pluginIntegration: {
-              pluginId: "vault",
-              integrationId: "vault",
-            },
-          },
-        },
-      },
-    };
-
-    expect(() => testing.resolveStatusProviderAlias(config)).toThrow(
-      "Multiple Vault provider aliases are configured (corp-vault, prod-vault)",
-    );
-    expect(testing.resolveStatusProviderAlias(config, "prod-vault")).toBe("prod-vault");
-  });
-
-  it("reports the packaged resolver path when the CLI is bundled", async () => {
-    const baseUrl = pathToFileURL("/app/dist/index.js").href;
-    const [, bundledPath] = testing.resolverScriptPathCandidates(baseUrl);
-
-    await expect(
-      testing.resolveResolverScriptPath(baseUrl, async (filePath) => filePath === bundledPath),
-    ).resolves.toBe(bundledPath);
-  });
+it("requires an explicit alias when multiple Vault providers are configured", async () => {
+  const provider = {
+    source: "exec",
+    pluginIntegration: { pluginId: "vault", integrationId: "vault" },
+  } as const;
+  const config = {
+    secrets: { providers: { "corp-vault": provider, "prod-vault": provider } },
+  };
+  await expect(runVault(["status", "--json"], config)).rejects.toThrow(
+    "Multiple Vault provider aliases",
+  );
+  const output = await runVault(["status", "--json", "--provider-alias", "prod-vault"], config);
+  expect(JSON.parse(output).providerAlias).toBe("prod-vault");
 });

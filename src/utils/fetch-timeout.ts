@@ -1,6 +1,7 @@
-// Fetch timeout helpers wrap fetch calls with timeout and abort behavior.
 import { redactSensitiveUrlLikeString } from "@openclaw/net-policy/redact-sensitive-url";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { monotonicNow } from "../shared/monotonic-time.js";
 import { resolveSafeTimeoutDelayMs } from "./timer-delay.js";
 
 const log = createSubsystemLogger("fetch-timeout");
@@ -12,6 +13,8 @@ type TimeoutAbortSignalParams = {
   signal?: AbortSignal;
   operation?: string;
   url?: string;
+  /** Read-only callers report the returned timeout without creating file logs. */
+  logTimeout?: boolean;
 };
 
 /**
@@ -41,7 +44,9 @@ function sanitizeTimeoutLogUrl(rawUrl: string | undefined): string | undefined {
     parsed.search = "";
     parsed.hash = "";
     const value = redactSensitiveUrlLikeString(parsed.toString());
-    return value.length > LOG_URL_MAX_CHARS ? `${value.slice(0, LOG_URL_MAX_CHARS)}...` : value;
+    return value.length > LOG_URL_MAX_CHARS
+      ? `${truncateUtf16Safe(value, LOG_URL_MAX_CHARS)}...`
+      : value;
   } catch {
     const withoutQueryOrHash = trimmed.split(URL_SECRET_SUFFIX_PATTERN, 1)[0] ?? "";
     const cleaned = redactSensitiveUrlLikeString(
@@ -55,7 +60,7 @@ function sanitizeTimeoutLogUrl(rawUrl: string | undefined): string | undefined {
       return undefined;
     }
     return cleaned.length > LOG_URL_MAX_CHARS
-      ? `${cleaned.slice(0, LOG_URL_MAX_CHARS)}...`
+      ? `${truncateUtf16Safe(cleaned, LOG_URL_MAX_CHARS)}...`
       : cleaned;
   }
 }
@@ -66,12 +71,14 @@ function abortDueToTimeout(
   startedAtMs: number,
   operation?: string,
   url?: string,
+  combinedSignal?: AbortSignal,
+  logTimeout = true,
 ) {
-  if (controller.signal.aborted) {
+  if (combinedSignal?.aborted ?? controller.signal.aborted) {
     return;
   }
   const sanitizedUrl = sanitizeTimeoutLogUrl(url);
-  const elapsedMs = Math.max(0, Date.now() - startedAtMs);
+  const elapsedMs = Math.max(0, monotonicNow() - startedAtMs);
   const delayMs = Math.max(0, elapsedMs - timeoutMs);
   // A large elapsed/timeout gap means the timer callback itself was starved,
   // which is more useful for operators than another plain timeout message.
@@ -88,14 +95,16 @@ function abortDueToTimeout(
   ]
     .filter((part): part is string => Boolean(part))
     .join(" ");
-  log.warn("fetch timeout reached; aborting operation", {
-    timeoutMs,
-    elapsedMs,
-    ...(eventLoopDelayHint ? { timerDelayMs: delayMs, eventLoopDelayHint } : {}),
-    consoleMessage,
-    ...(operation ? { operation } : {}),
-    ...(sanitizedUrl ? { url: sanitizedUrl } : {}),
-  });
+  if (logTimeout) {
+    log.warn("fetch timeout reached; aborting operation", {
+      timeoutMs,
+      elapsedMs,
+      ...(eventLoopDelayHint ? { timerDelayMs: delayMs, eventLoopDelayHint } : {}),
+      consoleMessage,
+      ...(operation ? { operation } : {}),
+      ...(sanitizedUrl ? { url: sanitizedUrl } : {}),
+    });
+  }
   const error = new Error("request timed out");
   error.name = "TimeoutError";
   controller.abort(error);
@@ -110,15 +119,15 @@ export function buildTimeoutAbortSignal(params: TimeoutAbortSignalParams): {
   cleanup: () => void;
   refresh: () => void;
 } {
-  const { timeoutMs, signal } = params;
-  if (!timeoutMs && !signal) {
-    return { signal: undefined, cleanup: () => {}, refresh: () => {} };
-  }
+  const { timeoutMs, signal: parentSignal } = params;
   if (!timeoutMs) {
-    return { signal, cleanup: () => {}, refresh: () => {} };
+    return { signal: parentSignal, cleanup: () => {}, refresh: () => {} };
   }
 
   const controller = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([parentSignal, controller.signal])
+    : controller.signal;
   const normalizedTimeoutMs = resolveSafeTimeoutDelayMs(timeoutMs);
   let active = true;
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
@@ -128,62 +137,41 @@ export function buildTimeoutAbortSignal(params: TimeoutAbortSignalParams): {
       normalizedTimeoutMs,
       controller,
       normalizedTimeoutMs,
-      Date.now(),
+      monotonicNow(),
       params.operation,
       params.url,
+      signal,
+      params.logTimeout,
     );
   };
   scheduleTimeout();
-  const onAbort = bindAbortRelay(controller);
-  if (signal) {
-    if (signal.aborted) {
-      controller.abort();
-    } else {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-  }
 
   return {
-    signal: controller.signal,
+    signal,
     refresh: () => {
-      if (!active || controller.signal.aborted) {
+      if (!active || signal.aborted) {
         return;
       }
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-      }
+      clearTimeout(timeoutId);
       scheduleTimeout();
     },
     cleanup: () => {
       active = false;
-      if (timeoutId) {
-        clearTimeout(timeoutId);
-      }
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
+      clearTimeout(timeoutId);
     },
   };
 }
 
-/**
- * Fetch wrapper that adds timeout support via AbortController.
- *
- * @param url - The URL to fetch
- * @param init - RequestInit options (headers, method, body, etc.)
- * @param timeoutMs - Timeout in milliseconds
- * @param fetchFn - The fetch implementation to use (defaults to global fetch)
- * @returns The fetch Response
- * @throws AbortError if the request times out
- */
 export async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   fetchFn: typeof fetch = fetch,
 ): Promise<Response> {
+  // The wrapper timeout ends at headers; caller cancellation still follows the response body.
   const { signal, cleanup } = buildTimeoutAbortSignal({
     timeoutMs: Math.max(1, timeoutMs),
+    signal: init.signal ?? undefined,
     operation: "fetchWithTimeout",
     url,
   });

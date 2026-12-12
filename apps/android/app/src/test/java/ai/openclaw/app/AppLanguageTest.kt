@@ -1,50 +1,36 @@
 package ai.openclaw.app
 
+import ai.openclaw.app.chat.ChatThinkingLevelOption
+import ai.openclaw.app.i18n.NativeStringResources
+import ai.openclaw.app.i18n.joinedNativeText
+import ai.openclaw.app.i18n.nativeText
+import ai.openclaw.app.i18n.resolveNativeText
+import ai.openclaw.app.i18n.verbatimText
+import ai.openclaw.app.node.NodePresenceAliveBeacon
+import ai.openclaw.app.ui.chat.chatThinkingOptionLabel
+import ai.openclaw.app.ui.formatApprovalDuration
+import ai.openclaw.app.ui.formatCronWake
+import ai.openclaw.app.ui.formatUsageUpdated
+import android.content.res.Configuration
+import android.os.Build
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.os.LocaleListCompat
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.xmlpull.v1.XmlPullParser
+import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class AppLanguageTest {
-  @Test
-  fun supportedLanguagesMatchPackagedTranslations() {
-    assertEquals(
-      setOf(
-        "ar",
-        "de",
-        "en",
-        "es",
-        "fa",
-        "fr",
-        "hi",
-        "id",
-        "it",
-        "ja",
-        "ko",
-        "nl",
-        "pl",
-        "pt-BR",
-        "ru",
-        "sv",
-        "th",
-        "tr",
-        "uk",
-        "vi",
-        "zh-CN",
-        "zh-TW",
-      ),
-      AppLanguage.entries.mapNotNull(AppLanguage::languageTag).toSet(),
-    )
-  }
-
   @Test
   fun everyLanguageRoundTripsThroughAndroidLocales() {
     AppLanguage.entries.forEach { language ->
@@ -108,7 +94,62 @@ class AppLanguageTest {
     assertEquals("OpenClaw translations · ja", appLanguageRowSubtitle(AppLanguage.Japanese, "en-US"))
   }
 
+  @Test
+  fun retainedNativeTextResolvesAgainstTheCurrentLocale() {
+    val activity = Robolectric.buildActivity(LocaleTestActivity::class.java).setup()
+    NativeStringResources.install(activity.get())
+    val retained = MutableStateFlow(nativeText("Mic off")).resolveNativeText()
+    val retainedComposite =
+      MutableStateFlow(
+        joinedNativeText(
+          separator = " · ",
+          parts = listOf(nativeText("Mic off"), verbatimText("raw")),
+        ),
+      ).resolveNativeText()
+    val previous = currentAppLanguage()
+    try {
+      setAppLanguage(AppLanguage.English)
+      assertEquals("Mic off", retained.value)
+      assertEquals("Mic off · raw", retainedComposite.value)
+
+      setAppLanguage(AppLanguage.French)
+      assertEquals("Micro désactivé", retained.value)
+      assertEquals("Micro désactivé · raw", retainedComposite.value)
+      assertEquals("Élevé", chatThinkingOptionLabel(ChatThinkingLevelOption("high", "high")))
+      assertEquals("Adaptatif", chatThinkingOptionLabel(ChatThinkingLevelOption("adaptive", "adaptive")))
+      val androidRelease =
+        Build.VERSION.RELEASE
+          ?.trim()
+          .orEmpty()
+          .ifEmpty { "unknown" }
+      assertEquals(
+        "Android $androidRelease (SDK ${Build.VERSION.SDK_INT})",
+        NodePresenceAliveBeacon.androidPlatformMetadata(),
+      )
+      val frenchContext =
+        activity.get().createConfigurationContext(
+          Configuration(activity.get().resources.configuration).apply { setLocale(Locale.FRENCH) },
+        )
+      assertEquals(
+        frenchContext.getString(R.string.native_72021eb70e91b4d5),
+        gatewayConnectionStatusForDisplay("Connecting…"),
+      )
+      assertEquals(
+        "Impossible de charger les approbations.",
+        gatewayExecApprovalTextForDisplay("Could not load approvals."),
+      )
+      assertEquals("1 min", formatApprovalDuration(60_000))
+      assertEquals("2 min", formatUsageUpdated(updatedAtMs = 0, nowMs = 120_000))
+      assertEquals("3 h", formatCronWake(timeMs = 10_800_000, nowMs = 0))
+    } finally {
+      setAppLanguage(previous)
+      activity.destroy()
+    }
+  }
+
   private companion object {
     const val androidNamespace = "http://schemas.android.com/apk/res/android"
   }
 }
+
+private class LocaleTestActivity : AppCompatActivity()

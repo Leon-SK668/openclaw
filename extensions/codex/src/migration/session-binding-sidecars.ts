@@ -4,21 +4,49 @@ import { isDeepStrictEqual } from "node:util";
 import {
   listAgentIds,
   resolveAgentDir,
-  resolveSessionAgentIds,
-} from "openclaw/plugin-sdk/agent-runtime";
-import { withFileLock, type FileLockOptions } from "openclaw/plugin-sdk/file-lock";
-import type { PluginStateKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
-import type { PluginDoctorStateMigration } from "openclaw/plugin-sdk/runtime-doctor";
+  resolveSessionAgentIdsStrict,
+} from "openclaw/plugin-sdk/agent-scope-runtime";
 import {
-  listSessionEntries,
-  resolveSessionFilePath,
-  resolveStorePath,
-  updateSessionStoreEntry,
-} from "openclaw/plugin-sdk/session-store-runtime";
+  canonicalPathFromExistingAncestor,
+  isPathInside,
+} from "openclaw/plugin-sdk/file-access-runtime";
+import { withFileLock, type FileLockOptions } from "openclaw/plugin-sdk/file-lock";
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
+import type { PluginStateKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+import {
+  archiveLegacyStateSource,
+  decodeUtf8Input,
+  legacyStateFileExists,
+  Utf8InputError,
+  type PluginDoctorStateMigration,
+} from "openclaw/plugin-sdk/runtime-doctor-migrations";
+import { pathExists } from "openclaw/plugin-sdk/security-runtime";
+import { resolveStorePath } from "openclaw/plugin-sdk/session-store-paths";
 import {
   CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
   CODEX_APP_SERVER_BINDING_NAMESPACE,
 } from "../app-server/session-binding-meta.js";
+import type { StoredCodexAppServerBinding as MigratedBindingRow } from "../app-server/session-binding-record.js";
+import {
+  readLegacySessionIndex,
+  resolveLegacySessionFileLocator,
+} from "./session-binding-legacy-index.js";
+import {
+  collectBindingOwners,
+  tryResolveLegacyBindingOwnerAgentId,
+  type LegacyBindingOwner,
+} from "./session-binding-owners.js";
+
+const loadSessionBinding = createLazyRuntimeModule(
+  () => import("../app-server/session-binding.js"),
+);
+const loadConversationBindingData = createLazyRuntimeModule(
+  () => import("../conversation-binding-data.js"),
+);
+const loadSessionStoreRuntime = createLazyRuntimeModule(async () => {
+  const { prepareSessionEntryPatch } = await import("openclaw/plugin-sdk/session-store-runtime");
+  return { prepareSessionEntryPatch };
+});
 
 const LEGACY_BINDING_SUFFIX = ".codex-app-server.json";
 const CODEX_AGENT_HARNESS_ID = "codex";
@@ -44,43 +72,24 @@ type LegacyBindingSource = {
   agentIds: Set<string>;
 };
 
-type LegacyBindingOwner = {
-  agentId: string;
-  sessionId: string;
-  sessionKey: string;
-  storePath: string;
-  transcriptPath: string;
-  agentHarnessId?: string;
-};
-
 type SourceMigrationResult = {
   archived: boolean;
   importedKeys: number;
-  warning?: string;
   notice?: string;
+  warning?: string;
+  warningDisposition?: "recoverable";
 };
-
-// Keep the doctor contract graph independent from the full Codex runtime.
-// The runtime parser loaded in migrateSource validates binding payloads before writes.
-type MigratedBindingRow =
-  | {
-      version: 1;
-      state: "active";
-      binding: unknown;
-      sessionId?: string;
-    }
-  | {
-      version: 1;
-      state: "cleared";
-      sessionId?: string;
-      retired?: true;
-    };
 
 async function collectSessionSurfaces(params: MigrationEnvironment): Promise<SessionSurface[]> {
   const surfaces = new Map<string, SessionSurface>();
-  const stateRoot = await canonicalizePath(params.stateDir);
-  const add = async (root: string, storePath: string, agentId: string, scan: boolean) => {
-    const canonicalRoot = await canonicalizePath(root);
+  const stateRoot = await canonicalPathFromExistingAncestor(params.stateDir);
+  const add = async (
+    root: string,
+    storePath: string,
+    agentId: string | undefined,
+    scan: boolean,
+  ) => {
+    const canonicalRoot = await canonicalPathFromExistingAncestor(root);
     const surface = surfaces.get(canonicalRoot) ?? {
       root: canonicalRoot,
       scan: false,
@@ -88,8 +97,14 @@ async function collectSessionSurfaces(params: MigrationEnvironment): Promise<Ses
       agentIds: new Set<string>(),
     };
     surface.scan ||= scan;
-    surface.storePaths.add(path.resolve(storePath));
-    surface.agentIds.add(agentId);
+    // A store's configured path defines how relative sessionFile locators are
+    // resolved. Keep it intact; canonicalize only when deduplicating aliases.
+    if (!storePath.endsWith(".sqlite")) {
+      surface.storePaths.add(path.resolve(storePath));
+    }
+    if (agentId) {
+      surface.agentIds.add(agentId);
+    }
     surfaces.set(canonicalRoot, surface);
   };
 
@@ -99,7 +114,7 @@ async function collectSessionSurfaces(params: MigrationEnvironment): Promise<Ses
     if (!entry.isDirectory() || entry.isSymbolicLink()) {
       continue;
     }
-    const agentId = resolveSessionAgentIds({
+    const agentId = resolveSessionAgentIdsStrict({
       agentId: entry.name,
       config: params.config,
     }).sessionAgentId;
@@ -114,83 +129,92 @@ async function collectSessionSurfaces(params: MigrationEnvironment): Promise<Ses
       env: params.env,
     });
     const root = path.dirname(storePath);
-    await add(root, storePath, agentId, isPathWithin(stateRoot, await canonicalizePath(root)));
+    await add(
+      root,
+      storePath,
+      agentId,
+      isPathInside(stateRoot, await canonicalPathFromExistingAncestor(root)),
+    );
   }
 
   const legacyRoot = path.join(params.stateDir, "sessions");
-  const defaultAgentId = resolveSessionAgentIds({ config: params.config }).defaultAgentId;
-  await add(legacyRoot, path.join(legacyRoot, "sessions.json"), defaultAgentId, true);
+  const legacyOwner = tryResolveLegacyBindingOwnerAgentId({
+    sessionKey: "",
+    config: params.config,
+  });
+  await add(legacyRoot, path.join(legacyRoot, "sessions.json"), legacyOwner, true);
   return [...surfaces.values()].toSorted((a, b) => a.root.localeCompare(b.root));
 }
 
 async function collectLegacyBindingSources(
   params: MigrationEnvironment,
   options: { firstOnly?: boolean } = {},
-): Promise<{ sources: LegacyBindingSource[]; surfaces: SessionSurface[] }> {
+): Promise<{
+  sources: LegacyBindingSource[];
+  surfaces: SessionSurface[];
+  failures: Utf8InputError[];
+}> {
   const surfaces = await collectSessionSurfaces(params);
   const sources = new Map<string, LegacyBindingSource>();
-  const addSource = async (sidecarPath: string, surface: SessionSurface) => {
-    const canonicalSidecar = await canonicalizePath(sidecarPath);
-    const source = sources.get(canonicalSidecar) ?? {
-      sidecarPath: canonicalSidecar,
-      transcriptPath: sidecarPath.slice(0, -LEGACY_BINDING_SUFFIX.length),
-      agentIds: new Set<string>(),
-    };
-    for (const agentId of surface.agentIds) {
-      source.agentIds.add(agentId);
-    }
-    sources.set(canonicalSidecar, source);
-    return source;
-  };
+  const failures: Utf8InputError[] = [];
   for (const surface of surfaces) {
     const sidecars = surface.scan
       ? walkSidecars(surface.root)
-      : iterateIndexedSidecars(surface, params);
+      : iterateIndexedSidecars(surface, failures);
     for await (const sidecarPath of sidecars) {
-      const source = await addSource(sidecarPath, surface);
+      const canonicalSidecar = await canonicalPathFromExistingAncestor(sidecarPath);
+      const source = sources.get(canonicalSidecar) ?? {
+        sidecarPath: canonicalSidecar,
+        transcriptPath: sidecarPath.slice(0, -LEGACY_BINDING_SUFFIX.length),
+        agentIds: new Set<string>(),
+      };
+      for (const agentId of surface.agentIds) {
+        source.agentIds.add(agentId);
+      }
+      sources.set(canonicalSidecar, source);
       if (options.firstOnly) {
-        return { sources: [source], surfaces };
+        return { sources: [source], surfaces, failures };
       }
     }
   }
   return {
     sources: [...sources.values()].toSorted((a, b) => a.sidecarPath.localeCompare(b.sidecarPath)),
     surfaces,
+    failures,
   };
 }
 
 async function* iterateIndexedSidecars(
   surface: SessionSurface,
-  params: MigrationEnvironment,
+  failures: Utf8InputError[],
 ): AsyncGenerator<string> {
   for (const storePath of surface.storePaths) {
-    let entries: ReturnType<typeof listSessionEntries>;
-    try {
-      entries = listSessionEntries({ storePath, hydrateSkillPromptRefs: false });
-    } catch {
+    const index = await readLegacySessionIndex(storePath);
+    if ("failure" in index) {
+      if (index.failure instanceof Utf8InputError) {
+        failures.push(index.failure);
+      }
       continue;
     }
-    for (const { sessionKey, entry } of entries) {
-      const sessionId = entry.sessionId?.trim();
-      if (!sessionId) {
+    for (const { entry } of index.entries) {
+      // Legacy sidecars sit beside file-era transcripts; sqlite-marker entries
+      // never had sidecars, so the raw locator is skipped for them.
+      const sessionFile = entry.sessionFile?.trim() ?? "";
+      if (sessionFile.startsWith("sqlite:")) {
         continue;
       }
-      const agentId = resolveLegacyBindingOwnerAgentId({
-        sessionKey,
-        config: params.config,
-        storeAgentIds: surface.agentIds,
-      });
       let transcriptPath: string;
       try {
-        transcriptPath = resolveSessionFilePath(sessionId, entry, {
-          sessionsDir: path.dirname(storePath),
-          agentId,
-        });
+        transcriptPath = await resolveLegacySessionFileLocator(
+          path.dirname(storePath),
+          entry,
+          entry.sessionId,
+        );
       } catch {
         continue;
       }
       const sidecarPath = `${transcriptPath}${LEGACY_BINDING_SUFFIX}`;
-      if (await isRegularFile(sidecarPath)) {
+      if (await legacyStateFileExists(sidecarPath)) {
         yield sidecarPath;
       }
     }
@@ -217,101 +241,6 @@ async function* walkSidecars(root: string): AsyncGenerator<string> {
   }
 }
 
-async function collectBindingOwners(
-  sources: LegacyBindingSource[],
-  surfaces: SessionSurface[],
-  params: MigrationEnvironment,
-): Promise<Map<string, LegacyBindingOwner[]>> {
-  const sourcePaths = new Set(
-    await Promise.all(sources.map((source) => canonicalizePath(source.transcriptPath))),
-  );
-  const owners = new Map<string, Map<string, LegacyBindingOwner>>();
-  const storePaths = new Set(surfaces.flatMap((surface) => [...surface.storePaths]));
-  const storeAgentIds = new Map<string, Set<string>>();
-  for (const surface of surfaces) {
-    for (const storePath of surface.storePaths) {
-      const agents = storeAgentIds.get(storePath) ?? new Set<string>();
-      for (const agentId of surface.agentIds) {
-        agents.add(agentId);
-      }
-      storeAgentIds.set(storePath, agents);
-    }
-  }
-  for (const storePath of storePaths) {
-    let entries: ReturnType<typeof listSessionEntries>;
-    try {
-      entries = listSessionEntries({ storePath, hydrateSkillPromptRefs: false });
-    } catch {
-      continue;
-    }
-    const sessionsDir = path.dirname(storePath);
-    for (const { sessionKey, entry } of entries) {
-      const sessionId = entry.sessionId?.trim();
-      if (!sessionId) {
-        continue;
-      }
-      const agentId = resolveLegacyBindingOwnerAgentId({
-        sessionKey,
-        config: params.config,
-        storeAgentIds: storeAgentIds.get(storePath),
-      });
-      let transcriptPath: string;
-      let legacyTranscriptPath: string;
-      try {
-        legacyTranscriptPath = resolveLegacySessionFileLocator(sessionsDir, entry, sessionId);
-        transcriptPath = await canonicalizePath(
-          resolveSessionFilePath(sessionId, entry, { sessionsDir, agentId }),
-        );
-      } catch {
-        continue;
-      }
-      if (!sourcePaths.has(transcriptPath)) {
-        continue;
-      }
-      const owner: LegacyBindingOwner = {
-        agentId,
-        sessionId,
-        sessionKey,
-        storePath,
-        transcriptPath: legacyTranscriptPath,
-        ...(entry.agentHarnessId?.trim() ? { agentHarnessId: entry.agentHarnessId.trim() } : {}),
-      };
-      const candidates = owners.get(transcriptPath) ?? new Map<string, LegacyBindingOwner>();
-      candidates.set(`${agentId}\0${sessionId}\0${sessionKey}\0${storePath}`, owner);
-      owners.set(transcriptPath, candidates);
-    }
-  }
-  return new Map([...owners].map(([key, values]) => [key, [...values.values()]]));
-}
-
-function resolveLegacySessionFileLocator(
-  sessionsDir: string,
-  entry: { sessionFile?: string },
-  sessionId: string,
-): string {
-  const sessionFile = entry.sessionFile?.trim();
-  return path.resolve(sessionsDir, sessionFile || `${sessionId}.jsonl`);
-}
-
-function resolveLegacyBindingOwnerAgentId(params: {
-  sessionKey: string;
-  config: MigrationEnvironment["config"];
-  storeAgentIds?: Set<string>;
-}): string {
-  if (params.sessionKey.trim().toLowerCase().startsWith("agent:")) {
-    return resolveSessionAgentIds({
-      sessionKey: params.sessionKey,
-      config: params.config,
-    }).sessionAgentId;
-  }
-  const storeAgentId = params.storeAgentIds?.size === 1 ? [...params.storeAgentIds][0] : undefined;
-  return resolveSessionAgentIds({
-    sessionKey: params.sessionKey,
-    config: params.config,
-    ...(storeAgentId ? { agentId: storeAgentId } : {}),
-  }).sessionAgentId;
-}
-
 function copyBindingForSession(stored: MigratedBindingRow, sessionId: string): MigratedBindingRow {
   return stored.state === "active"
     ? { version: 1, state: "active", binding: stored.binding, sessionId }
@@ -325,33 +254,41 @@ function copyBindingForSession(stored: MigratedBindingRow, sessionId: string): M
 
 async function migrateSource(
   source: LegacyBindingSource,
-  owner: LegacyBindingOwner | undefined,
+  candidates: LegacyBindingOwner[],
   params: MigrationParams,
   store: PluginStateKeyedStore<MigratedBindingRow>,
 ): Promise<SourceMigrationResult> {
   let importedKeys = 0;
-  const retain = (reason: string): SourceMigrationResult => ({
+  const retain = (
+    reason: string,
+    level: "warning" | "notice" = "warning",
+  ): SourceMigrationResult => ({
     archived: false,
     importedKeys,
-    warning: `Left Codex binding sidecar in place because ${reason}: ${source.sidecarPath}`,
+    [level]: `Left Codex binding sidecar in place because ${reason}: ${source.sidecarPath}`,
   });
+  const owner = candidates.length === 1 ? candidates[0] : undefined;
   try {
     return await withFileLock(source.sidecarPath, LEGACY_BINDING_LOCK_OPTIONS, async () => {
       const [contents, stat] = await Promise.all([
-        fs.readFile(source.sidecarPath, "utf8"),
+        fs.readFile(source.sidecarPath),
         fs.stat(source.sidecarPath),
       ]);
-      const raw = JSON.parse(contents) as Record<string, unknown>;
+      const raw = JSON.parse(
+        decodeUtf8Input(contents, `Legacy Codex binding ${source.sidecarPath}`),
+      ) as Record<string, unknown>;
       const [
-        { bindingStoreKey, createStoredCodexAppServerBinding, readCodexAppServerThreadBinding },
+        {
+          bindingStoreKey,
+          createStoredCodexAppServerBinding,
+          normalizeStoredCodexAppServerBindingFingerprints,
+          readStoredCodexAppServerBinding,
+        },
         { legacyCodexConversationBindingId },
-      ] = await Promise.all([
-        import("../app-server/session-binding.js"),
-        import("../conversation-binding-data.js"),
-      ]);
+      ] = await Promise.all([loadSessionBinding(), loadConversationBindingData()]);
       const agentId =
         owner?.agentId ?? (source.agentIds.size === 1 ? [...source.agentIds][0] : undefined);
-      const baseStored = createStoredCodexAppServerBinding(raw, {
+      const baseStored = await createStoredCodexAppServerBinding(raw, {
         now: stat.mtime.toISOString(),
         lookup: {
           config: params.config,
@@ -361,18 +298,33 @@ async function migrateSource(
       if (!baseStored) {
         return retain("its binding is invalid");
       }
-      if (owner?.agentHarnessId && owner.agentHarnessId !== CODEX_AGENT_HARNESS_ID) {
-        return retain(`its session is owned by agent harness ${owner.agentHarnessId}`);
+      if (candidates.length > 1) {
+        // The legacy writer keyed one sidecar to one active session file. Multiple
+        // current owners are indeterminate, so preserve the source without writes.
+        return retain(`${candidates.length} matching session owners make ownership ambiguous`);
       }
-
-      const sourceSessionFile =
-        typeof raw.sessionFile === "string" && raw.sessionFile.trim()
-          ? raw.sessionFile
-          : source.transcriptPath;
-      const ownerSessionFile =
-        typeof raw.sessionFile === "string" && raw.sessionFile.trim()
-          ? raw.sessionFile
-          : owner?.transcriptPath;
+      if (owner?.agentHarnessId === "") {
+        return retain(
+          "its session owner changed before Codex ownership could be recorded",
+          "notice",
+        );
+      }
+      if (owner?.agentHarnessId && owner.agentHarnessId !== CODEX_AGENT_HARNESS_ID) {
+        // Explicit foreign ownership is a complete decision, not an unsafe
+        // migration conflict. Preserve the sidecar for that harness without
+        // blocking every later Gateway startup.
+        return retain(`its session is owned by agent harness ${owner.agentHarnessId}`, "notice");
+      }
+      const readEvidence = params.context.readSessionIdentityEvidenceBatch;
+      const canonicalOwner =
+        owner && readEvidence
+          ? (await readEvidence([{ agentId: owner.agentId, sessionId: owner.sessionId }]))[0]
+          : undefined;
+      const canCreateOwner = !readEvidence || canonicalOwner?.state === "unknown";
+      const storedSessionFile =
+        typeof raw.sessionFile === "string" && raw.sessionFile.trim() ? raw.sessionFile : undefined;
+      const sourceSessionFile = storedSessionFile ?? source.transcriptPath;
+      const ownerSessionFile = storedSessionFile ?? owner?.transcriptPath;
       const conversationKeys = [
         sourceSessionFile,
         ...(ownerSessionFile && ownerSessionFile !== sourceSessionFile ? [ownerSessionFile] : []),
@@ -382,41 +334,89 @@ async function migrateSource(
           bindingId: legacyCodexConversationBindingId(sessionFile),
         }),
       );
+      const readNormalizedRow = async (
+        key: string,
+      ): Promise<MigratedBindingRow | string | undefined> => {
+        const current = await store.lookup(key);
+        if (current === undefined) {
+          return undefined;
+        }
+        const parsed = readStoredCodexAppServerBinding(current);
+        if (!parsed) {
+          return `current plugin state is invalid at ${key}`;
+        }
+        const normalized = normalizeStoredCodexAppServerBindingFingerprints(parsed);
+        if (!normalized) {
+          return `current plugin state is invalid at ${key}`;
+        }
+        if (isDeepStrictEqual(parsed, normalized)) {
+          return parsed;
+        }
+        if (parsed.lease && parsed.lease.expiresAt > Date.now()) {
+          return `current plugin state is leased at ${key}`;
+        }
+        const { observe, compareAndApply } = store;
+        if (!observe || !compareAndApply) {
+          return `current plugin state could not be normalized at ${key}`;
+        }
+        const observation = await observe(key);
+        const candidateParsed = readStoredCodexAppServerBinding(observation.value);
+        if (!candidateParsed || !isDeepStrictEqual(candidateParsed, parsed)) {
+          return `current plugin state changed at ${key}`;
+        }
+        const result = await compareAndApply(key, observation.comparison, {
+          operation: "update",
+          action: "set",
+          value: normalized,
+        });
+        if (result.status === "conflict") {
+          return `current plugin state changed at ${key}`;
+        }
+        importedKeys++;
+        return normalized;
+      };
       let currentConversation: MigratedBindingRow | undefined;
       for (const key of conversationKeys) {
-        currentConversation ??= await store.lookup(key);
+        const current = await readNormalizedRow(key);
+        if (typeof current === "string") {
+          return retain(current);
+        }
+        currentConversation ??= current;
       }
       const stored = currentConversation ?? baseStored;
-      if (stored.state !== "active" && stored.state !== "cleared") {
-        return retain(`canonical plugin state changed at ${conversationKeys[0]}`);
-      }
-      const sessionKey = owner
-        ? bindingStoreKey({
-            kind: "session",
-            agentId: owner.agentId,
-            sessionId: owner.sessionId,
-            sessionKey: owner.sessionKey,
-          })
+      const conversationEntries = conversationKeys.map((key) => ({ key, value: stored }));
+      const sessionEntry = owner
+        ? {
+            key: bindingStoreKey({
+              kind: "session",
+              agentId: owner.agentId,
+              sessionId: owner.sessionId,
+              sessionKey: owner.sessionKey,
+            }),
+            value: copyBindingForSession(stored, owner.sessionId),
+          }
         : undefined;
-      const entries = [
-        ...conversationKeys.map((key) => ({ key, value: stored })),
-        ...(owner && sessionKey
-          ? [{ key: sessionKey, value: copyBindingForSession(stored, owner.sessionId) }]
-          : []),
-      ];
-      const hasExpected = (value: MigratedBindingRow | undefined, expected: MigratedBindingRow) =>
-        expected.state === "cleared"
-          ? value?.state === "cleared" &&
-            value.sessionId === expected.sessionId &&
-            value.retired === expected.retired
-          : value?.state === "active" &&
-            value.sessionId === expected.sessionId &&
-            isDeepStrictEqual(readCodexAppServerThreadBinding(value.binding), expected.binding);
-
+      const entries = [...conversationEntries, ...(sessionEntry ? [sessionEntry] : [])];
+      const hasExpected = (value: MigratedBindingRow | undefined, target: MigratedBindingRow) => {
+        const parsed = readStoredCodexAppServerBinding(value);
+        if (!parsed) {
+          return false;
+        }
+        return target.state === "cleared"
+          ? parsed.state === "cleared" &&
+              parsed.sessionId === target.sessionId &&
+              parsed.retired === target.retired
+          : parsed.state === "active" &&
+              parsed.sessionId === target.sessionId &&
+              isDeepStrictEqual(parsed.binding, target.binding);
+      };
       for (const entry of entries) {
-        const current = await store.lookup(entry.key);
-        if (current !== undefined && !hasExpected(current, entry.value)) {
-          return retain(`canonical plugin state changed at ${entry.key}`);
+        const current = await readNormalizedRow(entry.key);
+        if (typeof current === "string") {
+          return retain(current);
+        }
+        if (current && !hasExpected(current, entry.value)) {
+          return retain(`current plugin state changed at ${entry.key}`);
         }
       }
       for (const entry of entries) {
@@ -424,56 +424,148 @@ async function migrateSource(
           importedKeys++;
         }
         if (!hasExpected(await store.lookup(entry.key), entry.value)) {
-          return retain(`canonical plugin state changed at ${entry.key}`);
+          return retain(`current plugin state changed at ${entry.key}`);
         }
       }
-      if (!owner) {
-        return {
-          archived: false,
-          importedKeys,
-          notice: `Left Codex binding sidecar in place after importing its conversation binding because its session owner could not be resolved: ${source.sidecarPath}`,
-        };
-      }
-      const ownershipWarning = await recordSessionOwner(owner);
-      if (ownershipWarning) {
-        return retain(ownershipWarning);
-      }
-      for (const entry of entries) {
-        if (!hasExpected(await store.lookup(entry.key), entry.value)) {
-          return retain(`canonical plugin state changed at ${entry.key}`);
+      if (owner) {
+        const ownershipResult = await recordSessionOwner(owner, params.env, {
+          canCreateOwner,
+          readEvidence,
+        });
+        const ownershipWarning =
+          typeof ownershipResult === "string"
+            ? ownershipResult
+            : ownershipResult
+              ? "its saved session was deleted"
+              : undefined;
+        if (ownershipWarning) {
+          if (sessionEntry?.value.state === "active") {
+            const { observe, compareAndApply } = store;
+            if (!observe || !compareAndApply) {
+              return retain(`${ownershipWarning}; its stale session binding could not be retired`);
+            }
+            const observation = await observe(sessionEntry.key);
+            const parsed = readStoredCodexAppServerBinding(observation.value);
+            if (
+              !(parsed?.lease && parsed.lease.expiresAt > Date.now()) &&
+              hasExpected(observation.value, sessionEntry.value)
+            ) {
+              await compareAndApply(sessionEntry.key, observation.comparison, {
+                operation: "update",
+                action: "set",
+                value: {
+                  version: 1,
+                  state: "cleared",
+                  sessionId: owner.sessionId,
+                  retired: true,
+                },
+              });
+            }
+            if (hasExpected(await store.lookup(sessionEntry.key), sessionEntry.value)) {
+              return retain(`${ownershipWarning}; its stale session binding could not be retired`);
+            }
+          }
+          // Imported active session state is retired before reaching here.
+          // The remaining sidecar may belong to the new owner, so preserve it
+          // as a note; failed retirement and revalidation stay warnings above.
+          if (typeof ownershipResult === "string") {
+            return retain(ownershipWarning, "notice");
+          }
         }
       }
-      await archiveBindingSidecar(source.sidecarPath);
+      // Legacy writers only created sidecars for an existing session file. Once
+      // unique ownership is recorded, or zero ownership is proven, it is safe to archive.
+      const archiveWarnings: string[] = [];
+      await archiveLegacyStateSource({
+        filePath: source.sidecarPath,
+        label: "Codex app-server binding",
+        changes: [],
+        warnings: archiveWarnings,
+      });
+      if (archiveWarnings.length > 0 && (await pathExists(source.sidecarPath))) {
+        return retain(archiveWarnings.join("; "));
+      }
       return { archived: true, importedKeys };
     });
   } catch (error) {
+    if (error instanceof Utf8InputError) {
+      return { ...retain(error.message), warningDisposition: "recoverable" };
+    }
+    // Parallel doctor runs can both discover a source before the first archives it.
+    if (
+      (error as NodeJS.ErrnoException).code === "ENOENT" &&
+      !(await pathExists(source.sidecarPath))
+    ) {
+      return { archived: true, importedKeys };
+    }
     return retain(`migration or archiving failed: ${String(error)}`);
   }
 }
 
-async function recordSessionOwner(owner: LegacyBindingOwner): Promise<string | undefined> {
-  const updated = await updateSessionStoreEntry({
+async function recordSessionOwner(
+  owner: LegacyBindingOwner,
+  env: NodeJS.ProcessEnv,
+  options: {
+    canCreateOwner: boolean;
+    readEvidence: MigrationParams["context"]["readSessionIdentityEvidenceBatch"];
+  },
+): Promise<string | { deleted: true } | undefined> {
+  const { prepareSessionEntryPatch } = await loadSessionStoreRuntime();
+  // Legacy indexes are offline inputs; only the canonical session can change ownership now.
+  let ownershipRefusal: string | undefined;
+  let observedCanonicalEntry = false;
+  const updated = await prepareSessionEntryPatch({
+    agentId: owner.agentId,
+    env,
+    ...(options.canCreateOwner
+      ? {
+          fallbackEntry: {
+            sessionId: owner.sessionId,
+            updatedAt: owner.updatedAt ?? 0,
+            ...(owner.lifecycleRevision ? { lifecycleRevision: owner.lifecycleRevision } : {}),
+          },
+        }
+      : {}),
+    preserveActivity: true,
+    requireWriteSuccess: true,
+    skipMaintenance: true,
     storePath: owner.storePath,
     sessionKey: owner.sessionKey,
-    skipMaintenance: true,
-    requireWriteSuccess: true,
-    update: (entry) => {
-      if (entry.sessionId.trim() !== owner.sessionId) {
+    prepare: (entry, { existingEntry }) => {
+      observedCanonicalEntry = existingEntry !== undefined;
+      if (
+        entry.sessionId.trim() !== owner.sessionId ||
+        entry.lifecycleRevision !== owner.lifecycleRevision
+      ) {
+        ownershipRefusal = "its session owner changed before Codex ownership could be recorded";
         return null;
       }
-      const harnessId = entry.agentHarnessId?.trim();
-      return harnessId ? null : { agentHarnessId: CODEX_AGENT_HARNESS_ID };
+      const harnessId =
+        typeof entry.agentHarnessId === "string" ? entry.agentHarnessId.trim() : undefined;
+      if (entry.agentHarnessId !== undefined && !harnessId) {
+        ownershipRefusal = "Codex harness ownership could not be recorded on its session";
+        return null;
+      }
+      if (harnessId && harnessId !== CODEX_AGENT_HARNESS_ID) {
+        ownershipRefusal = `its session is owned by agent harness ${harnessId}`;
+        return null;
+      }
+      return { agentHarnessId: CODEX_AGENT_HARNESS_ID };
     },
   });
-  if (!updated || updated.sessionId.trim() !== owner.sessionId) {
-    return "its session owner changed before Codex ownership could be recorded";
+  // A declined patch can return the unchanged row, not only null.
+  if (!updated || ownershipRefusal) {
+    if (!options.canCreateOwner && !observedCanonicalEntry && options.readEvidence) {
+      const current = (
+        await options.readEvidence([{ agentId: owner.agentId, sessionId: owner.sessionId }])
+      )[0];
+      if (current?.state === "absent") {
+        return { deleted: true };
+      }
+    }
+    return ownershipRefusal ?? "its session owner changed before Codex ownership could be recorded";
   }
-  const harnessId = updated.agentHarnessId?.trim();
-  return harnessId === CODEX_AGENT_HARNESS_ID
-    ? undefined
-    : harnessId
-      ? `its session is owned by agent harness ${harnessId}`
-      : "Codex harness ownership could not be recorded on its session";
+  return undefined;
 }
 
 async function readDirectoryEntries(directory: string) {
@@ -489,124 +581,94 @@ async function readDirectoryEntries(directory: string) {
   }
 }
 
-async function isRegularFile(filePath: string): Promise<boolean> {
-  try {
-    return (await fs.stat(filePath)).isFile();
-  } catch {
-    return false;
+export async function collectLegacySessionBindingBackupResources(params: MigrationEnvironment) {
+  const { sources } = await collectLegacyBindingSources(params);
+  return sources.map(({ sidecarPath }) => ({ path: sidecarPath, kind: "file" as const }));
+}
+
+export async function detectLegacySessionBindingSidecars(params: MigrationParams) {
+  const { sources, failures } = await collectLegacyBindingSources(params, { firstOnly: true });
+  if (failures.length > 0) {
+    return { preview: failures.map((error) => error.message) };
   }
+  return sources.length > 0
+    ? {
+        preview: [
+          `- Codex app-server bindings: legacy sidecar -> plugin state (${CODEX_APP_SERVER_BINDING_NAMESPACE})`,
+        ],
+      }
+    : null;
 }
 
-function isPathWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  // Bare ".." (candidate is root's parent) must stay outside; treating it as
-  // inside would let doctor recursively scan the whole tree above stateDir.
-  return (
-    relative === "" ||
-    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
-}
-
-async function canonicalizePath(filePath: string): Promise<string> {
-  try {
-    return await fs.realpath(filePath);
-  } catch {
-    return path.resolve(filePath);
+export async function migrateLegacySessionBindingSidecars(params: MigrationParams) {
+  const changes: string[] = [];
+  const warnings: string[] = [];
+  const notices: string[] = [];
+  const { sources, surfaces, failures } = await collectLegacyBindingSources(params);
+  if (sources.length === 0) {
+    return {
+      changes,
+      warnings: failures.map((error) => error.message),
+      ...(failures.length > 0 ? { warningDisposition: "recoverable" as const } : {}),
+    };
   }
-}
-
-async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await fs.access(filePath);
-    return true;
-  } catch {
-    return false;
+  const ownerCollection = await collectBindingOwners(sources, surfaces, params);
+  if (ownerCollection.failures.length > 0) {
+    warnings.push(
+      `Left ${sources.length} Codex binding sidecar(s) in place because session ownership is indeterminate: ${ownerCollection.failures.join("; ")}`,
+    );
+    return {
+      changes,
+      warnings,
+      ...(ownerCollection.failures.every((error) => error instanceof Utf8InputError)
+        ? { warningDisposition: "recoverable" as const }
+        : {}),
+    };
   }
-}
-
-async function firstFreeArchivePath(sourcePath: string): Promise<string> {
-  for (let index = 2; ; index++) {
-    const candidate = `${sourcePath}.migrated.${index}`;
-    if (!(await pathExists(candidate))) {
-      return candidate;
+  const store = params.context.openPluginStateKeyedStore<MigratedBindingRow>({
+    namespace: CODEX_APP_SERVER_BINDING_NAMESPACE,
+    maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+    overflowPolicy: "reject-new",
+  });
+  let migrated = 0;
+  let partialImports = 0;
+  let recoverableWarnings = 0;
+  for (const source of sources) {
+    const candidates =
+      ownerCollection.owners.get(await canonicalPathFromExistingAncestor(source.transcriptPath)) ??
+      [];
+    const result = await migrateSource(source, candidates, params, store);
+    if (result.warning) {
+      warnings.push(result.warning);
+      if (result.warningDisposition === "recoverable") {
+        recoverableWarnings++;
+      }
+    }
+    if (result.notice) {
+      notices.push(result.notice);
+    }
+    if (result.archived) {
+      migrated++;
+    } else {
+      partialImports += result.importedKeys;
     }
   }
-}
-
-async function archiveBindingSidecar(sourcePath: string): Promise<void> {
-  const archivePath = `${sourcePath}.migrated`;
-  if (await pathExists(archivePath)) {
-    const [sourceBytes, archiveBytes] = await Promise.all([
-      fs.readFile(sourcePath),
-      fs.readFile(archivePath),
-    ]);
-    if (sourceBytes.equals(archiveBytes)) {
-      await fs.rm(sourcePath, { force: true });
-      return;
-    }
-    await fs.rename(sourcePath, await firstFreeArchivePath(sourcePath));
-    return;
+  if (migrated > 0) {
+    changes.push(
+      `Migrated ${migrated} Codex app-server binding sidecar(s) to plugin state and archived the legacy sources`,
+    );
   }
-  await fs.rename(sourcePath, archivePath);
+  if (partialImports > 0) {
+    changes.push(
+      `Migrated ${partialImports} safe Codex app-server binding row(s) to plugin state; retained legacy sidecars needing review`,
+    );
+  }
+  return {
+    changes,
+    warnings,
+    ...(warnings.length > 0 && warnings.length === recoverableWarnings
+      ? { warningDisposition: "recoverable" as const }
+      : {}),
+    ...(notices.length > 0 ? { notices } : {}),
+  };
 }
-
-export const stateMigrations: PluginDoctorStateMigration[] = [
-  {
-    id: "codex-app-server-sidecars-to-plugin-state",
-    label: "Codex app-server thread bindings",
-    async detectLegacyState(params) {
-      const { sources } = await collectLegacyBindingSources(params, { firstOnly: true });
-      return sources.length > 0
-        ? {
-            preview: [
-              `- Codex app-server bindings: legacy sidecar -> plugin state (${CODEX_APP_SERVER_BINDING_NAMESPACE})`,
-            ],
-          }
-        : null;
-    },
-    async migrateLegacyState(params) {
-      const changes: string[] = [];
-      const warnings: string[] = [];
-      const notices: string[] = [];
-      const { sources, surfaces } = await collectLegacyBindingSources(params);
-      if (sources.length === 0) {
-        return { changes, warnings };
-      }
-      const owners = await collectBindingOwners(sources, surfaces, params);
-      const store = params.context.openPluginStateKeyedStore<MigratedBindingRow>({
-        namespace: CODEX_APP_SERVER_BINDING_NAMESPACE,
-        maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
-        overflowPolicy: "reject-new",
-      });
-      let migrated = 0;
-      let partialImports = 0;
-      for (const source of sources) {
-        const candidates = owners.get(await canonicalizePath(source.transcriptPath)) ?? [];
-        const owner = candidates.length === 1 ? candidates[0] : undefined;
-        const result = await migrateSource(source, owner, params, store);
-        if (result.warning) {
-          warnings.push(result.warning);
-        }
-        if (result.notice) {
-          notices.push(result.notice);
-        }
-        if (result.archived) {
-          migrated++;
-        } else {
-          partialImports += result.importedKeys;
-        }
-      }
-      if (migrated > 0) {
-        changes.push(
-          `Migrated ${migrated} Codex app-server binding sidecar(s) to plugin state and archived the legacy sources`,
-        );
-      }
-      if (partialImports > 0) {
-        changes.push(
-          `Migrated ${partialImports} safe Codex app-server binding row(s) to plugin state; retained legacy sidecars needing review`,
-        );
-      }
-      return notices.length > 0 ? { changes, warnings, notices } : { changes, warnings };
-    },
-  },
-];

@@ -1,30 +1,34 @@
 # Telegram Plugin Guide
 
-Read this before any change under `extensions/telegram/`. These are intentional
-maintainer decisions and review-binding invariants, not incidental
-implementation details. Also read `extensions/AGENTS.md` for the plugin
-boundary rules.
-
-Verified against Telegram Bot API 10.1, July 1 2026.
-
 ## Reliability Invariants
 
-- Durable-before-ack on both transports. Polling: the ingress worker advances
-  its offset only after the parent's committed spool enqueue. Webhook: respond
-  200 only after the spool write; a spool-write failure returning non-200 is
-  the redelivery contract, not an error to fix.
-- Completed spool rows tombstone via `complete()`, never `delete`. Telegram can
-  refetch an update after dispatch, and callback side effects would rerun on a
-  plain delete.
-- One retry policy. `spooled-update-retry-policy.ts` is the sole owner of spool
-  backoff and dead-letter decisions; the polling and webhook drains both
-  consume it. The dead-letter age gate is a product decision: over-limit
-  updates keep retrying at the capped delay and only tombstone once older than
-  the minimum age. Do not dead-letter on raw attempt counts, and do not
-  "unstick" a lane by removing the gate.
-- Never swallow inbound processing errors. A transient store error on a
-  spooled replay must record a `failed-retryable` processing result; a
-  swallowed throw acks the update as completed and deletes the message.
+### Core drain contracts (do not re-implement in Telegram)
+
+- Claim, complete, retry, supersede: core drain
+  (`src/channels/AGENTS.md#durable-ingress`); never re-implement.
+
+### Telegram-owned (transport + channel policy)
+
+- Album and forward buffers hold flushes while the same-lane backlog contains a matching member; quiet windows stay sized for Telegram delivery, not local load.
+- Durable-before-ack on both transports. Polling: ingress worker advances its
+  offset only after the parent's committed spool enqueue
+  (`writeTelegramSpooledUpdate`). Webhook: respond 200 only after the spool
+  write; non-200 on write failure is the redelivery contract.
+- `update_id`↔event-id encoding and per-chat/topic lane derivation stay in
+  `telegram-ingress-spool.ts` / sequential-key.
+- Polling and webhook both: enqueue, then wake the monitor from
+  `telegram-ingress-drain-factory.ts`. No private claim loops.
+- Stall timeout: `OPENCLAW_TELEGRAM_SPOOLED_HANDLER_TIMEOUT_MS` →
+  `adoptionStallTimeoutMs` (default 5 min) via
+  `resolveTelegramAdoptionStallTimeoutMs`.
+- Non-retryable classifier: `telegram-ingress-non-retryable.ts`
+  (missing harness, dispatch-dedupe rollback).
+- Supersede predicate: `telegram-ingress-supersede.ts` — authorized abort text
+  and `/new` or `/reset` may supersede pre-adoption user work. Settings and
+  other commands queue behind pending input; command entities alone do not cancel it.
+- room_event ambient work shares the sequential lane so a later user turn can
+  supersede it pre-adoption; adopted user turns are never touched (core drain
+  supersede is pre-adoption only).
 - No per-message full-store writes. Hot-path SQLite writes are per-entry.
   Rewriting a cache on every send or read stalls the event loop, and that
   stall masquerades as a polling stall (the sent-message-cache regression).
@@ -39,9 +43,14 @@ Verified against Telegram Bot API 10.1, July 1 2026.
   400 falls back to a legacy reply. New recoveries go into the shared
   predicates (`send-error-predicates.ts`, `reply-parameters.ts`), never into
   one funnel only.
-- Outbound flood waits honor `retry_after` up to
-  `TELEGRAM_OUTBOUND_RETRY_AFTER_CAP_MS`; do not re-clamp Telegram sends to the
-  generic channel retry ceiling.
+- Outbound flood waits have one owner: `getOrCreateAccountThrottler` in
+  `account-throttler.ts` (wraps grammY `apiThrottler`); every client for a
+  token goes through it. A 429 pauses every call for that bot token until
+  `retry_after` (one fixed 1 s pause when it is missing; a shorter concurrent
+  429 never shortens an active pause).
+  Final replies wait and retry within `TELEGRAM_OUTBOUND_FLOOD_BUDGET_MS`;
+  stream previews and typing run as replaceable requests and are skipped, not
+  queued. Send retry runners must not retry 429 themselves.
 - Webhook security ordering. The secret header is validated first
   (constant-time compare, single-header enforcement, connection close on 401);
   the request rate limit budgets only failed-auth attempts so Telegram's own
@@ -69,7 +78,17 @@ Verified against Telegram Bot API 10.1, July 1 2026.
   behavior directly. Avoid custom Bot API wrappers for behavior grammY already
   owns.
 - Throttling is bot-token scoped. All Telegram API clients for the same token
-  share one grammY `apiThrottler()` instance.
+  share one limiter owned by `account-throttler.ts`. The limiter mirrors
+  grammY `apiThrottler()` defaults (upstream does not expose its Bottleneck
+  instances for disposal). Retirement runs in the Gateway process: the
+  account lifecycle hooks (config change, removal, `stopAccount`) release the
+  throttler once its token is no longer configured, settling queued group
+  sends and chat actions that have not started transport I/O — including
+  pacing and authorization-backoff waits — before disconnecting limiters
+  while in-flight requests finish; the final dispatch boundary re-checks
+  retirement for DM and group actions alike. A token still configured
+  (unchanged reloads, manual stops) keeps its limiter. The CLI lifecycle
+  hooks release in the mutating process as well.
 - Do not silently retry failed topic sends without topic metadata. A
   wrong-surface success is worse than a loud Telegram error.
 - DM topics and forum topics are distinct. `direct_messages_topic_id` and
@@ -107,9 +126,7 @@ Verified against Telegram Bot API 10.1, July 1 2026.
 
 ## Review Standard
 
-- Telegram behavior PRs need real Telegram proof when they touch transport,
-  streaming, topics, callbacks, authorization, or reply context. Prefer the
-  bot-to-bot QA lane or an equivalent live Telegram probe over synthetic-only
-  validation.
 - Reliability PRs (spool, drain, retry, ack, offset paths) need crash-window
   or restart-replay test proof, not just happy-path tests.
+- Test ownership, independent expected outcomes and discriminating negative
+  controls: follow [test-audit](../../.agents/skills/test-audit/SKILL.md).

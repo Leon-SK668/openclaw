@@ -1,4 +1,7 @@
 import AVFAudio
+#if os(macOS)
+import AVFoundation
+#endif
 import Foundation
 import Observation
 import OpenClawKit
@@ -29,7 +32,9 @@ public protocol VoiceNoteAudioCapture: AnyObject {
 
 extension VoiceNoteAudioCapture {
     /// Metering is a UI nicety; test captures may skip it.
-    public func currentLevel() -> Double? { nil }
+    public func currentLevel() -> Double? {
+        nil
+    }
 }
 
 /// A completed voice-note recording ready to stage as a chat attachment.
@@ -70,6 +75,7 @@ public final class OpenClawVoiceNoteRecorder {
     @ObservationIgnored private let timerIntervalNanoseconds: UInt64
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private var timerTask: Task<Void, Never>?
+    @ObservationIgnored private var permissionRequestID: UUID?
     @ObservationIgnored private var captureAdmissionHandler: @MainActor () -> Bool = { true }
 
     /// Creates a recorder backed by the system audio recorder.
@@ -151,19 +157,25 @@ public final class OpenClawVoiceNoteRecorder {
     public func start() async -> Bool {
         guard self.state == .idle || self.errorMessage != nil else { return false }
         guard self.captureAdmissionHandler() else {
-            self.fail(message: String(localized: "Push-to-talk is using the microphone."))
+            self.fail(message: String(localized: "Another feature is using the microphone."))
             return false
         }
 
         self.elapsedSeconds = 0
         self.state = .requestingPermission
-        guard await self.capture.requestPermission() else {
+        let requestID = UUID()
+        self.permissionRequestID = requestID
+        let granted = await self.capture.requestPermission()
+        // The permission dialog can outlive cancellation and a newer start attempt.
+        guard self.permissionRequestID == requestID, self.state == .requestingPermission else { return false }
+        self.permissionRequestID = nil
+        guard granted else {
             self.fail(message: String(localized: "Microphone access is required. Enable it in Settings."))
             return false
         }
-        guard self.state == .requestingPermission else { return false }
 
-        let fileURL = self.makeTemporaryFileURL()
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-note-\(UUID().uuidString).m4a")
         self.onRecordingActiveChanged?(true)
         do {
             try self.capture.start(url: fileURL)
@@ -171,7 +183,8 @@ public final class OpenClawVoiceNoteRecorder {
             try? FileManager.default.removeItem(at: fileURL)
             self.capture.cancel()
             self.onRecordingActiveChanged?(false)
-            self.fail(message: String(localized: "Could not start recording: \(error.localizedDescription)"))
+            chatUILogger.error("voice note start failed: \(error.localizedDescription, privacy: .public)")
+            self.fail(message: String(localized: "Couldn’t start recording."))
             return false
         }
 
@@ -200,6 +213,7 @@ public final class OpenClawVoiceNoteRecorder {
     public func cancel() {
         // The chat view model owns the file after claiming the handoff.
         if case .staging = self.state { return }
+        self.permissionRequestID = nil
         let fileURL: URL? = switch self.state {
         case let .recording(_, fileURL):
             fileURL
@@ -263,11 +277,6 @@ public final class OpenClawVoiceNoteRecorder {
         try? FileManager.default.removeItem(at: fileURL)
         self.fail(message: String(localized: "Recording was interrupted. Try again."))
     }
-
-    private func makeTemporaryFileURL() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("voice-note-\(UUID().uuidString).m4a")
-    }
 }
 
 /// AVAudioRecorder-backed AAC voice-note capture.
@@ -298,22 +307,11 @@ public final class OpenClawVoiceNoteAudioCapture: NSObject, VoiceNoteAudioCaptur
 
     public func requestPermission() async -> Bool {
         #if os(iOS)
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted:
-            return true
-        case .denied:
-            return false
-        case .undetermined:
-            return await withCheckedContinuation { continuation in
-                AVAudioApplication.requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        @unknown default:
-            return false
-        }
+        await AVAudioApplication.requestRecordPermission()
+        #elseif os(macOS)
+        await AVCaptureDevice.requestAccess(for: .audio)
         #else
-        return false
+        false
         #endif
     }
 
@@ -352,9 +350,7 @@ public final class OpenClawVoiceNoteAudioCapture: NSObject, VoiceNoteAudioCaptur
     public func stop() -> TimeInterval {
         guard let recorder = self.recorder else { return 0 }
         let duration = recorder.currentTime
-        recorder.stop()
-        self.recorder = nil
-        self.deactivateAudioSession()
+        self.cancel()
         return duration
     }
 
@@ -390,9 +386,7 @@ public final class OpenClawVoiceNoteAudioCapture: NSObject, VoiceNoteAudioCaptur
 
     private func captureDidFail() {
         guard self.recorder != nil else { return }
-        self.recorder?.stop()
-        self.recorder = nil
-        self.deactivateAudioSession()
+        self.cancel()
         self.failureHandler?()
     }
 

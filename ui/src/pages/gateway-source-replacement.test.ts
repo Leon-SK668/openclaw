@@ -1,56 +1,128 @@
 /* @vitest-environment jsdom */
 
-import { nothing } from "lit";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SkillsLibraryListResult } from "@openclaw/gateway-protocol";
+import { createRouter } from "@openclaw/uirouter";
+import { createComponent, flush } from "solid-js";
+import { afterEach, expect, it, vi } from "vitest";
+import { createDeferred as deferred } from "../../../test/helpers/promise.js";
 import type { GatewayBrowserClient } from "../api/gateway.ts";
-import type { ApplicationContext, ApplicationGatewaySnapshot } from "../app/context.ts";
-import type { SessionsRouteData } from "./sessions/sessions-page.ts";
-import type { SkillsRouteData } from "./skills/skills-page.ts";
-import type { UsageRouteData } from "./usage/usage-page.ts";
-import "./cron/cron-page.ts";
-import "./debug/debug-page.ts";
-import "./instances/instances-page.ts";
-import "./logs/logs-page.ts";
-import "./sessions/sessions-page.ts";
-import "./skills/skills-page.ts";
-import "./tasks/tasks-page.ts";
-import "./usage/usage-page.ts";
+import type { AgentsListResult } from "../api/types.ts";
+import type { RouteId } from "../app-routes.ts";
+import type { ApplicationContext } from "../app/context.ts";
+import { createGatewayMetadataObserver } from "../app/gateway-observers.ts";
+import { createApplicationGateway } from "../test-helpers/application-context-fixtures.ts";
+import { gatewayHelloForMethods } from "../test-helpers/gateway-methods.ts";
+import { mountSolid } from "../test-helpers/mount-solid.ts";
+import { createRouteLoaderOptions } from "../test-helpers/route-loader-options.ts";
+import { createSolidApplicationContextProvider } from "../test-helpers/solid-application-context.tsx";
+import { waitForSolid } from "../test-helpers/solid-settle.ts";
+import { waitForFast } from "../test-helpers/wait-for.ts";
+import { EMPTY_MODEL_PROVIDERS_DATA } from "./model-providers/load.ts";
+import {
+  createAuthStatus,
+  createEmptyModelProvidersRouteData,
+  createPage as createModelProvidersPage,
+  drainPageUpdates,
+  mountPage as mountModelProvidersPage,
+  unmountPage as unmountModelProvidersPage,
+} from "./model-providers/model-providers-page.test-support.tsx";
+import { pages as skillsPages } from "./skills/route.ts";
+import { SkillsPage } from "./skills/skills-page.tsx";
+import type { SkillsRouteData } from "./skills/view-types.ts";
+import { createReport, createSkill } from "./skills/view.test-support.ts";
+import type { UsageRouteData } from "./usage/types.ts";
+import {
+  cacheSnapshot,
+  cleanupUsagePageTest,
+  createPendingUsageRouteData,
+  createPage as createUsagePage,
+  focusDocument,
+} from "./usage/usage-page.test-support.ts";
+import "./model-providers/model-providers-page.tsx";
 
-type TestPage = HTMLElement & {
-  context: ApplicationContext;
-  render: () => unknown;
-  readonly updateComplete: Promise<boolean>;
-};
+const USAGE_PAYLOAD_TTL_MS = 5 * 60_000;
+const mainAgents = { defaultId: "main", agents: [{ id: "main" }] };
+const authStatus = (displayName: string, ts = 1) =>
+  createAuthStatus([{ provider: "openai", displayName }], ts);
+const staleSnapshot = (context: ApplicationContext) => ({
+  ...context.gateway.snapshot,
+  hello: gatewayHelloForMethods([]),
+});
+const agentList = (id: string) => ({
+  defaultId: id,
+  mainKey: `agent:${id}:main`,
+  scope: "all",
+  agents: [{ id }],
+});
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((nextResolve) => {
-    resolve = nextResolve;
-  });
-  return { promise, resolve };
+function usageResult(key?: string): NonNullable<UsageRouteData["result"]> {
+  return {
+    ...cacheSnapshot("fresh").result,
+    sessions: key ? [{ key, usage: null }] : [],
+  };
 }
 
-function gatewayWithClient(
-  client: GatewayBrowserClient,
-  connected: boolean,
-): ApplicationContext["gateway"] {
-  const snapshot: ApplicationGatewaySnapshot = {
-    client,
-    connected,
-    reconnecting: false,
-    hello: null,
-    assistantAgentId: null,
-    sessionKey: "main",
-    lastError: null,
-    lastErrorCode: null,
-  };
+function mockClient(handlers: Record<string, () => unknown>, fallback?: () => unknown) {
+  const request = vi.fn(async (method: string) => {
+    const handler = handlers[method] ?? fallback;
+    if (!handler) {
+      throw new Error(`Unexpected request: ${method}`);
+    }
+    return handler();
+  });
+  return { request, client: { request } as unknown as GatewayBrowserClient };
+}
+
+function modelClient(loadAuth: () => unknown, hash = "hash") {
+  return mockClient(
+    {
+      "models.authStatus": loadAuth,
+      "models.list": () => ({ models: [] }),
+      "config.get": () => ({ config: {}, hash }),
+      "usage.status": () => ({ updatedAt: 2, providers: [] }),
+      "sessions.usage": () => ({ aggregates: { byProvider: [] } }),
+    },
+    () => ({}),
+  );
+}
+
+function skillsClient(handlers: Record<string, () => unknown>) {
+  return mockClient({
+    "skills.library.list": () =>
+      ({
+        entries: [],
+        profileId: null,
+        multipleProfiles: false,
+        defaultTarget: "workspace",
+        canManageWorkspace: true,
+        defaultSelectionLimit: 64,
+      }) satisfies SkillsLibraryListResult,
+    ...handlers,
+  });
+}
+
+function agentContext(client: GatewayBrowserClient) {
+  return contextWithClient(client, {
+    connected: true,
+    agentsList: mainAgents,
+    selectedAgentId: "main",
+  });
+}
+
+function securityVerdicts() {
   return {
-    snapshot,
-    eventLog: [],
-    subscribe: () => () => undefined,
-    subscribeEvents: () => () => undefined,
-    subscribeEventLog: () => () => undefined,
-  } as unknown as ApplicationContext["gateway"];
+    schema: "openclaw.skills.security-verdicts.v1",
+    items: [
+      {
+        registry: "https://clawhub.ai",
+        ok: true,
+        decision: "pass",
+        requestedSlug: "agentreceipt",
+        requestedVersion: "1.2.3",
+        securityStatus: "clean",
+      },
+    ],
+  };
 }
 
 function contextWithClient(
@@ -59,441 +131,452 @@ function contextWithClient(
     connected?: boolean;
     agentsList?: unknown;
     ensureList?: () => Promise<unknown>;
+    selectedAgentId?: string | null;
+    scopes?: readonly string[];
   } = {},
-): ApplicationContext {
+) {
+  const source = createApplicationGateway();
+  source.publish({
+    ...source.gateway.snapshot,
+    client,
+    phase: options.connected ? "connected" : "stopped",
+    hello: gatewayHelloForMethods([], options.scopes),
+    sessionKey: "main",
+  });
   const subscribe = () => () => undefined;
   const agentsList = options.agentsList ?? null;
-  return {
-    basePath: "",
-    gateway: gatewayWithClient(client, options.connected ?? false),
+  const createSelection = () => ({
+    state: {
+      selectedId: options.selectedAgentId ?? null,
+      scopeId: options.selectedAgentId ?? null,
+    },
+    intentRevision: 0,
+    set: vi.fn(),
+    setScope: vi.fn(),
+    subscribe,
+  });
+  const context = {
+    router: createRouter<RouteId, ApplicationContext>({
+      routes: [
+        { id: "chat", path: "/chat", component: () => ({}) },
+        { id: "skill-settings", path: "/settings/skills", component: () => ({}) },
+      ],
+    }),
+    gateway: source.gateway,
     agents: {
       state: { agentsList, agentsLoading: false, agentsError: null },
       ensureList: options.ensureList ?? vi.fn(async () => agentsList),
       subscribe,
     },
-    agentIdentity: { get: () => undefined, ensure: vi.fn(async () => undefined), subscribe },
-    agentSelection: { subscribe },
-    channels: { subscribe },
-    runtimeConfig: { state: { configSnapshot: null }, subscribe },
-    sessions: {
-      state: { result: null, loading: false },
-      list: vi.fn(async () => null),
+    agentSelection: createSelection(),
+    settingsAgentSelection: createSelection(),
+    runtimeConfig: {
+      state: { configSnapshot: {}, configLoading: false },
+      ensureLoaded: vi.fn(async () => undefined),
+      ensureDisplayLoaded: vi.fn(async () => undefined),
       subscribe,
     },
-    workboard: { subscribe },
+    overlays: {
+      snapshot: { updateRunning: false, updateReconciliationPending: false },
+      subscribe,
+    },
     navigate: vi.fn(),
-    preload: vi.fn(async () => undefined),
   } as unknown as ApplicationContext;
+  const { gateway, publish } = source;
+  return Object.assign(context, {
+    emitConnected(connected: boolean) {
+      publish({
+        ...gateway.snapshot,
+        phase: connected ? "connected" : "stopped",
+        hello: connected ? gatewayHelloForMethods([], options.scopes) : gateway.snapshot.hello,
+      });
+    },
+    reconnect() {
+      this.emitConnected(false);
+      this.emitConnected(true);
+    },
+  });
 }
 
-function createPage(tagName: string, context: ApplicationContext): TestPage {
-  const page = document.createElement(tagName) as TestPage;
-  page.context = context;
-  page.render = () => nothing;
+function retireContext(context: ApplicationContext) {
+  const previous = context.gateway.snapshot;
+  createGatewayMetadataObserver(() => true).synchronize(previous, {
+    ...previous,
+    phase: "stopped",
+  });
+}
+
+async function mountUsagePage(
+  context: ApplicationContext,
+  result: UsageRouteData["result"],
+  gatewaySnapshot = context.gateway.snapshot,
+) {
+  const page = await createUsagePage(context.gateway.snapshot.client!, false, context);
+  page.routeData = {
+    ...createPendingUsageRouteData(context.gateway, "2026-07-08"),
+    gatewaySnapshot,
+    result,
+    loadedAtMs: Date.now(),
+  };
+  await page.updateComplete;
   return page;
 }
 
-async function replaceContext(
-  page: TestPage,
-  replacementClient: GatewayBrowserClient,
-  options: { connected?: boolean; agentsList?: unknown } = {},
-): Promise<void> {
-  page.remove();
-  page.context = contextWithClient(replacementClient, options);
-  document.body.append(page);
-  await page.updateComplete;
+function skillReport(
+  name: string,
+  overrides: Parameters<typeof createSkill>[0] = {},
+): ReturnType<typeof createReport> {
+  return createReport([createSkill({ name, skillKey: name, ...overrides })]);
 }
 
-afterEach(() => {
-  document.body.replaceChildren();
-  vi.restoreAllMocks();
+function mountSkillsPage(
+  context: ApplicationContext,
+  gatewaySnapshot = context.gateway.snapshot,
+  loadedRouteData?: SkillsRouteData,
+) {
+  const provider = createSolidApplicationContextProvider(context);
+  const routeData: SkillsRouteData = {
+    gateway: context.gateway,
+    gatewaySnapshot,
+    agents: context.agents,
+    requestedAgentId: null,
+    selectedAgentId: context.settingsAgentSelection.state.selectedId,
+    selectionIntentRevision: context.settingsAgentSelection.intentRevision,
+    error: null,
+    ...loadedRouteData,
+  };
+  const mounted = mountSolid(
+    () => createComponent(SkillsPage, { routeData, surface: "settings" }),
+    { wrapper: provider.wrapper },
+  );
+  let currentContext = context;
+  const page = () => mounted.container.querySelector("openclaw-skills-page")!;
+  flush();
+  return {
+    find: (selector: string) => page().querySelector<HTMLElement>(selector),
+    text: () => page().textContent,
+    replaceContext(next: ApplicationContext) {
+      retireContext(currentContext);
+      currentContext = next;
+      provider.setContext(next);
+      flush();
+    },
+  };
+}
+
+function linkedSkillReport() {
+  return skillReport("Repo Skill", {
+    skillKey: "repo-skill",
+    skillCard: { present: true, path: "/tmp/skill-card.md", sizeBytes: 20 },
+    clawhub: {
+      status: "linked",
+      valid: true,
+      registry: "https://clawhub.ai",
+      slug: "agentreceipt",
+      installedVersion: "1.2.3",
+      installedAt: 123,
+      originPath: "/tmp/.clawhub/origin.json",
+      lockPath: "/tmp/workspace/.clawhub/lock.json",
+    },
+  });
+}
+
+afterEach(cleanupUsagePageTest);
+
+it("retries interrupted usage and clears retained data on provider replacement", async () => {
+  focusDocument();
+  const interrupted = deferred<UsageRouteData["result"]>();
+  const freshResult = usageResult("fresh");
+  let usageRequestCount = 0;
+  const { client } = mockClient(
+    {
+      "sessions.usage": () => (++usageRequestCount === 1 ? interrupted.promise : freshResult),
+      "usage.status": () => ({ providers: [{ provider: "old", displayName: "Old", windows: [] }] }),
+    },
+    () => ({}),
+  );
+  const harness = contextWithClient(client, { connected: true });
+  const page = await mountUsagePage(harness, usageResult("cached"));
+  const expectFresh = () =>
+    expect(page.usageResult?.sessions.map(({ key }) => key)).toEqual(["fresh"]);
+  void page.refresh();
+  await waitForFast(() => expect(usageRequestCount).toBe(1));
+  harness.reconnect();
+
+  await waitForFast(expectFresh);
+  interrupted.resolve(usageResult("stale"));
+  await Promise.resolve();
+  await Promise.resolve();
+  expectFresh();
+  page.read().callbacks.details.onSelectSession("fresh", false, ["fresh"]);
+  expect(page.usageSelectedSessions).toEqual(["fresh"]);
+  expect(page.read().data.providerUsage).toEqual([
+    { provider: "old", displayName: "Old", windows: [] },
+  ]);
+  retireContext(harness);
+  page.remove();
+  page.context = contextWithClient(client);
+  document.body.append(page.element);
+  await page.updateComplete;
+  expect(page.usageResult).toBeNull();
+  expect(page.read().data.providerUsage).toEqual([]);
+  expect(page.usageSelectedSessions).toEqual([]);
 });
 
-describe("gateway source replacement across reconnect with a reused client", () => {
-  it("preserves matching sessions route data on the first bind", async () => {
-    const client = {} as GatewayBrowserClient;
-    const context = contextWithClient(client, { connected: true });
-    const routeData = {
-      gateway: context.gateway,
-      gatewaySnapshot: context.gateway.snapshot,
-      result: { count: 1, sessions: [{ key: "old" }] },
-      error: null,
-      expandedSessionKey: null,
-      showArchived: false,
-    } as unknown as SessionsRouteData;
-    const page = createPage("openclaw-sessions-page", context) as TestPage & {
-      routeData: SessionsRouteData;
-      result: SessionsRouteData["result"];
-    };
-    page.routeData = routeData;
-
-    document.body.append(page);
-    await page.updateComplete;
-
-    expect(page.result?.sessions.map((session) => session.key)).toEqual(["old"]);
-    expect(context.sessions.list).not.toHaveBeenCalled();
+it("gates same-client usage reconnects by payload age and page visibility", async () => {
+  const loadedAt = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(loadedAt);
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const { client, request } = mockClient(
+    {
+      "sessions.usage": () => usageResult(),
+      "usage.status": () => ({ providers: [] }),
+    },
+    () => ({ daily: [] }),
+  );
+  const harness = contextWithClient(client, { connected: true });
+  await mountUsagePage(harness, usageResult(), {
+    ...harness.gateway.snapshot,
   });
+  expect(request.mock.calls.map(([method]) => method)).toEqual(["usage.status"]);
+  harness.reconnect();
+  expect(request.mock.calls.filter(([method]) => method === "sessions.usage")).toEqual([]);
+  request.mockClear();
 
-  it("preserves matching usage route data on the first bind", async () => {
-    const request = vi.fn();
-    const client = { request } as unknown as GatewayBrowserClient;
-    const context = contextWithClient(client, { connected: true });
-    const result = { sessions: [{ key: "old" }] } as unknown as UsageRouteData["result"];
-    const routeData = {
-      gateway: context.gateway,
-      gatewaySnapshot: context.gateway.snapshot,
-      query: {
-        startDate: "2026-07-08",
-        endDate: "2026-07-08",
-        scope: "family",
-        timeZone: "local",
-        agentId: null,
-      },
-      result,
-      costSummary: null,
-      providerUsageSummary: null,
-      error: null,
-    } satisfies UsageRouteData;
-    const page = createPage("openclaw-usage-page", context) as TestPage & {
-      routeData: UsageRouteData;
-      usageResult: UsageRouteData["result"];
-    };
-    page.routeData = routeData;
+  clock.mockReturnValue(loadedAt + USAGE_PAYLOAD_TTL_MS);
+  visibility.mockReturnValue("hidden");
+  harness.reconnect();
+  expect(request).not.toHaveBeenCalled();
 
-    document.body.append(page);
-    await page.updateComplete;
+  visibility.mockReturnValue("visible");
+  document.dispatchEvent(new Event("visibilitychange"));
+  window.dispatchEvent(new Event("focus"));
+  await waitForFast(() =>
+    expect(request.mock.calls.map(([method]) => method).toSorted()).toEqual([
+      "sessions.usage",
+      "usage.status",
+    ]),
+  );
+});
 
-    expect(page.usageResult).toBe(result);
-    expect(request).not.toHaveBeenCalled();
-  });
+it("discards Model Providers work from a replaced source that reuses its client", async () => {
+  const staleAuth = deferred<unknown>();
+  let authCalls = 0;
+  const { client } = modelClient(() =>
+    ++authCalls === 1 ? staleAuth.promise : authStatus("Fresh provider", 2),
+  );
+  const page = createModelProvidersPage(agentContext(client));
+  const providerNames = () => page.view.props.cards.map((card) => card.displayName);
+  page.routeData = createEmptyModelProvidersRouteData(page.context);
+  mountModelProvidersPage(page);
+  await waitForFast(() => expect(authCalls).toBe(1));
 
-  it("rejects usage route data from an earlier same-client gateway epoch", async () => {
-    const freshResult = { sessions: [{ key: "fresh" }] } as unknown as UsageRouteData["result"];
-    const request = vi.fn(async (method: string) => {
-      if (method === "sessions.usage") {
-        return freshResult;
-      }
-      return {};
+  retireContext(page.context);
+  unmountModelProvidersPage(page);
+  page.context = agentContext(client);
+  mountModelProvidersPage(page);
+  await page.updateComplete;
+  await waitForFast(() => expect(providerNames()).toContain("Fresh provider"));
+
+  staleAuth.resolve(authStatus("Retired provider"));
+  await drainPageUpdates(page);
+  expect(providerNames()).toContain("Fresh provider");
+  expect(providerNames()).not.toContain("Retired provider");
+});
+
+it.each(["resolve", "reject"])(
+  "adopts the Skills page while its route-prepared inventory read will %s",
+  async (outcome) => {
+    const pending = deferred<ReturnType<typeof skillReport>>();
+    const { client, request } = skillsClient({ "skills.status": () => pending.promise });
+    const context = contextWithClient(client, {
+      connected: true,
+      agentsList: mainAgents,
+      selectedAgentId: "main",
     });
-    const client = { request } as unknown as GatewayBrowserClient;
-    const context = contextWithClient(client, { connected: true });
-    const staleResult = { sessions: [{ key: "stale" }] } as unknown as UsageRouteData["result"];
-    const page = createPage("openclaw-usage-page", context) as TestPage & {
-      routeData: UsageRouteData;
-      usageResult: UsageRouteData["result"];
-    };
-    page.routeData = {
-      gateway: context.gateway,
-      gatewaySnapshot: { ...context.gateway.snapshot },
-      query: {
-        startDate: "2026-07-08",
-        endDate: "2026-07-08",
-        scope: "family",
-        timeZone: "local",
-        agentId: null,
-      },
-      result: staleResult,
-      costSummary: null,
-      providerUsageSummary: null,
-      error: null,
-    };
-
-    document.body.append(page);
-    await page.updateComplete;
-    await vi.waitFor(() => expect(page.usageResult).toBe(freshResult));
-
-    expect(request).toHaveBeenCalledWith("sessions.usage", expect.any(Object));
-    expect(page.usageResult).not.toBe(staleResult);
-  });
-
-  it("preserves matching skills route data on the first bind", async () => {
-    const request = vi.fn();
-    const client = { request } as unknown as GatewayBrowserClient;
-    const agentsList = { defaultId: "main", agents: [{ id: "main" }] };
-    const context = contextWithClient(client, { connected: true, agentsList });
-    const report = { skills: [{ skillKey: "old" }] } as unknown as SkillsRouteData["report"];
-    const routeData = {
-      gateway: context.gateway,
-      gatewaySnapshot: context.gateway.snapshot,
-      agents: context.agents,
-      agentsList,
-      selectedAgentId: "main",
-      report,
-      error: null,
-    } as unknown as SkillsRouteData;
-    const page = createPage("openclaw-skills-page", context) as TestPage & {
-      routeData: SkillsRouteData;
-      skillsReport: SkillsRouteData["report"];
-    };
-    page.routeData = routeData;
-
-    document.body.append(page);
-    await page.updateComplete;
-
-    expect(page.skillsReport).toBe(report);
-    expect(request).not.toHaveBeenCalled();
-  });
-
-  it("rejects skills route data from an earlier same-client gateway epoch", async () => {
-    const freshReport = { skills: [{ skillKey: "fresh" }] } as unknown as SkillsRouteData["report"];
-    const request = vi.fn(async (method: string) =>
-      method === "skills.status" ? freshReport : undefined,
+    const route = await skillsPages[1].loader!(
+      context,
+      createRouteLoaderOptions({ pathname: "/skills/settings", search: "", hash: "" }),
     );
-    const client = { request } as unknown as GatewayBrowserClient;
-    const agentsList = { defaultId: "main", agents: [{ id: "main" }] };
-    const context = contextWithClient(client, { connected: true, agentsList });
-    const staleReport = { skills: [{ skillKey: "stale" }] } as unknown as SkillsRouteData["report"];
-    const page = createPage("openclaw-skills-page", context) as TestPage & {
-      routeData: SkillsRouteData;
-      skillsReport: SkillsRouteData["report"];
-    };
-    page.routeData = {
-      gateway: context.gateway,
-      gatewaySnapshot: { ...context.gateway.snapshot },
-      agents: context.agents,
-      agentsList,
-      selectedAgentId: "main",
-      report: staleReport,
-      error: null,
-    } as unknown as SkillsRouteData;
+    if ("type" in route) {
+      throw new Error("Expected Skills settings route data");
+    }
+    expect(request).toHaveBeenCalledWith("skills.status", { agentId: "main" });
+    const mounted = mountSkillsPage(context, context.gateway.snapshot, route);
+    const input = mounted.find('input[name="skills-filter"]') as HTMLInputElement;
+    input.value = "prepared";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await waitForSolid(() => expect(input.value).toBe("prepared"));
+    expect(input.disabled).toBe(false);
+    expect(mounted.find(".plugins-toolbar .refresh-button")?.getAttribute("aria-busy")).toBe(
+      "true",
+    );
+    expect(mounted.find(".skills-toolbar__status option")?.textContent).toBe("All");
+    expect(mounted.text()).toContain("Loading");
+    expect(mounted.text()).not.toContain("No skills");
+    if (outcome === "resolve") {
+      pending.resolve(skillReport("Prepared skill"));
+      await waitForSolid(() => expect(mounted.text()).toContain("Prepared skill"));
+    } else {
+      pending.reject(new Error("Inventory unavailable"));
+      await waitForSolid(() => expect(mounted.text()).toContain("Inventory unavailable"));
+      expect(mounted.find(".skills-toolbar__status option")?.textContent).toBe("All");
+      expect(mounted.text()).not.toContain("No skills");
+    }
+    expect(mounted.find('input[name="skills-filter"]')).toBe(input);
+    expect(input.value).toBe("prepared");
+    expect(request.mock.calls.filter(([method]) => method === "skills.status")).toHaveLength(1);
+  },
+);
 
-    document.body.append(page);
-    await page.updateComplete;
-    await vi.waitFor(() => expect(page.skillsReport).toBe(freshReport));
-
-    expect(page.skillsReport).not.toBe(staleReport);
+it("does not prepare Skills inventory without operator read access", async () => {
+  const { client, request } = skillsClient({ "skills.status": () => skillReport("Private skill") });
+  const context = contextWithClient(client, {
+    connected: true,
+    agentsList: mainAgents,
+    selectedAgentId: "main",
+    scopes: ["operator.sessions.read"],
   });
+  const route = await skillsPages[1].loader!(
+    context,
+    createRouteLoaderOptions({ pathname: "/skills/settings", search: "", hash: "" }),
+  );
+  if ("type" in route) {
+    throw new Error("Expected Skills settings route data");
+  }
+  mountSkillsPage(context, context.gateway.snapshot, route);
+  await waitForSolid(() => expect(request).not.toHaveBeenCalled());
+});
 
-  it("clears sessions loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-sessions-page", contextWithClient(client)) as TestPage & {
-      result: unknown;
-      selectedKeys: Set<string>;
-      checkpointItemsByKey: Record<string, unknown>;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.result = { sessions: [{ key: "old" }] };
-    page.selectedKeys = new Set(["old"]);
-    page.checkpointItemsByKey = { old: [{}] };
-
-    await replaceContext(page, client);
-
-    expect(page.result).toBeNull();
-    expect(page.selectedKeys.size).toBe(0);
-    expect(page.checkpointItemsByKey).toEqual({});
+it("loads skills from cloned route scope and retires verdicts across disconnect and replacement", async () => {
+  const pending = deferred<{ schema: string; items: unknown[] }>();
+  const verdicts = securityVerdicts();
+  let verdictRequests = 0;
+  const { client } = skillsClient({
+    "skills.status": () => linkedSkillReport(),
+    "skills.skillCard": () => ({ skillKey: "repo-skill", content: "Previous provider card" }),
+    "skills.securityVerdicts": () => (++verdictRequests === 1 ? pending.promise : verdicts),
   });
-
-  it("clears usage loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-usage-page", contextWithClient(client)) as TestPage & {
-      usageResult: unknown;
-      providerUsageSummary: unknown;
-      usageSelectedSessions: string[];
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.usageResult = { sessions: [{ key: "old" }] };
-    page.providerUsageSummary = { providers: [{ provider: "old" }] };
-    page.usageSelectedSessions = ["old"];
-
-    await replaceContext(page, client);
-
-    expect(page.usageResult).toBeNull();
-    expect(page.providerUsageSummary).toBeNull();
-    expect(page.usageSelectedSessions).toEqual([]);
+  const harness = contextWithClient(client, {
+    connected: true,
+    agentsList: mainAgents,
+    selectedAgentId: "main",
   });
-
-  it("clears skills loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-skills-page", contextWithClient(client)) as TestPage & {
-      agentsList: unknown;
-      skillsReport: unknown;
-      skillCardContents: Record<string, string>;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.agentsList = { agents: [{ id: "old" }] };
-    page.skillsReport = { skills: [{ key: "old" }] };
-    page.skillCardContents = { old: "stale" };
-
-    await replaceContext(page, client);
-
-    expect(page.agentsList).toBeNull();
-    expect(page.skillsReport).toBeNull();
-    expect(page.skillCardContents).toEqual({});
+  vi.mocked(harness.navigate).mockImplementation((routeId, options) => {
+    if (routeId !== "skill-settings") {
+      throw new Error(`Unexpected route: ${routeId}`);
+    }
+    void harness.router.navigate(
+      routeId,
+      harness,
+      {},
+      {
+        pathname: options?.pathname ?? "/settings/skills",
+        search: options?.search ?? "",
+        hash: "",
+      },
+    );
   });
-
-  it("discards an agent list from a replaced skills source that reuses its client", async () => {
-    const pending = deferred<SkillsRouteData["agentsList"]>();
-    const ensureList = vi.fn(() => pending.promise);
-    const request = vi.fn(async () => ({ skills: [] }));
-    const client = { request } as unknown as GatewayBrowserClient;
-    const context = contextWithClient(client, { ensureList });
-    const page = createPage("openclaw-skills-page", context) as TestPage & {
-      agentsList: SkillsRouteData["agentsList"];
-      connected: boolean;
-      loadAgents: () => Promise<void>;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    (context.gateway.snapshot as ApplicationGatewaySnapshot).connected = true;
-    page.connected = true;
-
-    const load = page.loadAgents();
-    await vi.waitFor(() => expect(ensureList).toHaveBeenCalledOnce());
-    const replacementAgents = {
-      defaultId: "fresh",
-      mainKey: "agent:fresh:main",
-      scope: "all",
-      agents: [{ id: "fresh" }],
-    } as unknown as NonNullable<SkillsRouteData["agentsList"]>;
-    await replaceContext(page, client, { connected: true, agentsList: replacementAgents });
-
-    pending.resolve({
-      defaultId: "stale",
-      mainKey: "agent:stale:main",
-      scope: "all",
-      agents: [{ id: "stale" }],
-    } as unknown as NonNullable<SkillsRouteData["agentsList"]>);
-    await load;
-
-    expect(page.agentsList).toBe(replacementAgents);
+  const mounted = mountSkillsPage(harness, {
+    ...harness.gateway.snapshot,
   });
+  await waitForSolid(() =>
+    expect(mounted.find(".plugins-item")?.textContent).toContain("Refreshing"),
+  );
+  mounted.find('[aria-label="Open Repo Skill details"]')!.click();
+  await waitForSolid(() =>
+    expect(mounted.find(".skill-page .sidebar-markdown")?.textContent).toContain(
+      "Previous provider card",
+    ),
+  );
+  const row = mounted.find(".plugins-item");
+  harness.emitConnected(false);
+  pending.resolve(verdicts);
+  await pending.promise;
+  await waitForSolid(() => expect(mounted.text()).not.toContain("Refreshing"));
+  expect(mounted.find(".plugins-item")).toBe(row);
+  expect(row?.textContent).toContain("Repo Skill");
+  expect(mounted.text()).not.toContain("Clean");
+  expect(mounted.find('[role="alert"]')).toBeNull();
+  harness.emitConnected(true);
+  await waitForSolid(() => expect(mounted.find(".plugins-item")?.textContent).toContain("Clean"));
+  expect(mounted.text()).toContain("Repo Skill");
+  expect(verdictRequests).toBe(2);
 
-  it("clears logs loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-logs-page", contextWithClient(client)) as TestPage & {
-      logsEntries: unknown[];
-      logsFile: string | null;
-      logsCursor: number | null;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.logsEntries = [{ raw: "old" }];
-    page.logsFile = "/old/provider.log";
-    page.logsCursor = 42;
+  mounted.replaceContext(contextWithClient(client));
+  await waitForSolid(() => expect(mounted.find(".plugins-item")).toBeNull());
+  expect(mounted.text()).not.toContain("Repo Skill");
+  expect(mounted.text()).not.toContain("Clean");
+  expect(mounted.text()).not.toContain("Previous provider card");
+  expect(mounted.find(".skill-page")).toBeNull();
+});
 
-    await replaceContext(page, client);
-
-    expect(page.logsEntries).toEqual([]);
-    expect(page.logsFile).toBeNull();
-    expect(page.logsCursor).toBeNull();
-  });
-
-  it("clears diagnostics loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-debug-page", contextWithClient(client)) as TestPage & {
-      debugStatus: unknown;
-      debugHealth: unknown;
-      debugModels: unknown[];
-      debugHeartbeat: unknown;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.debugStatus = { version: "old" };
-    page.debugHealth = { ok: true };
-    page.debugModels = [{ id: "old" }];
-    page.debugHeartbeat = { provider: "old" };
-
-    await replaceContext(page, client);
-
-    expect(page.debugStatus).toBeNull();
-    expect(page.debugHealth).toBeNull();
-    expect(page.debugModels).toEqual([]);
-    expect(page.debugHeartbeat).toBeNull();
-  });
-
-  it("discards diagnostics from a replaced provider that reuses its client", async () => {
-    const pending = deferred<unknown>();
-    const request = vi.fn(() => pending.promise);
-    const client = { request } as unknown as GatewayBrowserClient;
-    const context = contextWithClient(client);
-    const page = createPage("openclaw-debug-page", context) as TestPage & {
-      connected: boolean;
-      debugLoading: boolean;
-      debugStatus: unknown;
-      loadDiagnostics: () => Promise<void>;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    (context.gateway.snapshot as ApplicationGatewaySnapshot).connected = true;
-    page.connected = true;
-
-    const load = page.loadDiagnostics();
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(4));
-    await replaceContext(page, client);
-    pending.resolve({ models: [{ id: "stale" }], stale: true });
-    await load;
-
-    expect(page.debugLoading).toBe(false);
-    expect(page.debugStatus).toBeNull();
-  });
-
-  it("clears cron data loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-cron-page", contextWithClient(client)) as TestPage & {
-      cron: {
-        client: GatewayBrowserClient | null;
-        connected: boolean;
-        cronStatus: unknown;
-        cronJobs: unknown[];
+it.each([
+  [
+    "usage",
+    async () => {
+      const { client } = mockClient({ "sessions.usage": () => usageResult("fresh") }, () => ({}));
+      const context = contextWithClient(client, { connected: true });
+      const page = await mountUsagePage(context, usageResult("stale"), staleSnapshot(context));
+      return () => page.usageResult?.sessions.map(({ key }) => key);
+    },
+  ],
+  [
+    "Model Providers",
+    async () => {
+      const { client } = modelClient(() => authStatus("fresh", 2), "fresh");
+      const context = contextWithClient(client, { connected: true, selectedAgentId: "main" });
+      const page = createModelProvidersPage(context);
+      page.routeData = {
+        ...createEmptyModelProvidersRouteData(context),
+        client,
+        gatewaySnapshot: staleSnapshot(context),
+        data: { ...EMPTY_MODEL_PROVIDERS_DATA, authStatus: authStatus("stale") },
       };
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.cron = {
-      ...page.cron,
-      cronStatus: { enabled: true },
-      cronJobs: [{ id: "old" }],
-    };
+      mountModelProvidersPage(page);
+      return () => page.view.props.cards.map((card) => card.displayName);
+    },
+  ],
+  [
+    "skills",
+    async () => {
+      const { client } = skillsClient({ "skills.status": () => skillReport("fresh") });
+      const context = agentContext(client);
+      const mounted = mountSkillsPage(context, staleSnapshot(context));
+      return mounted.text;
+    },
+  ],
+] as const)("rejects %s route data from an earlier same-client epoch", async (page, mount) => {
+  const read = await mount();
+  await waitForSolid(() => expect(read()).toContain("fresh"));
+  if (page === "usage") {
+    expect(read()).toEqual(["fresh"]);
+  }
+  expect(read()).not.toContain("stale");
+});
 
-    await replaceContext(page, client);
-
-    expect(page.cron.cronStatus).toBeNull();
-    expect(page.cron.cronJobs).toEqual([]);
+it("discards an agent list from a replaced skills source that reuses its client", async () => {
+  const pending = deferred<AgentsListResult | null>();
+  const ensureList = vi.fn(() => pending.promise);
+  const { client, request } = skillsClient({
+    "skills.status": () => skillReport("Replacement agent skill"),
   });
-
-  it("clears presence loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-instances-page", contextWithClient(client)) as TestPage & {
-      entries: unknown[];
-      error: string | null;
-      status: string | null;
-      hostsRevealed: boolean;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.entries = [{ instanceId: "old" }];
-    page.error = "old error";
-    page.status = "old status";
-    page.hostsRevealed = true;
-
-    await replaceContext(page, client);
-
-    expect(page.entries).toEqual([]);
-    expect(page.error).toBeNull();
-    expect(page.status).toBeNull();
-    expect(page.hostsRevealed).toBe(false);
-  });
-
-  it("clears tasks loaded by the previous provider", async () => {
-    const client = {} as GatewayBrowserClient;
-    const page = createPage("openclaw-tasks-page", contextWithClient(client)) as TestPage & {
-      tasks: unknown[];
-      error: string | null;
-      cancellingTaskIds: Set<string>;
-    };
-    document.body.append(page);
-    await page.updateComplete;
-    page.tasks = [{ taskId: "old" }];
-    page.error = "old error";
-    page.cancellingTaskIds = new Set(["old"]);
-
-    await replaceContext(page, client);
-
-    expect(page.tasks).toEqual([]);
-    expect(page.error).toBeNull();
-    expect(page.cancellingTaskIds.size).toBe(0);
-  });
+  const context = contextWithClient(client, { connected: true, ensureList });
+  const mounted = mountSkillsPage(context, staleSnapshot(context));
+  await waitForSolid(() => expect(ensureList).toHaveBeenCalled());
+  mounted.replaceContext(
+    contextWithClient(client, {
+      connected: true,
+      agentsList: agentList("fresh"),
+      selectedAgentId: "fresh",
+    }),
+  );
+  await waitForSolid(() => expect(mounted.text()).toContain("Replacement agent skill"));
+  pending.resolve(agentList("stale") as unknown as AgentsListResult);
+  await pending.promise;
+  flush();
+  expect(mounted.text()).toContain("Replacement agent skill");
+  expect(request).toHaveBeenCalledWith("skills.status", { agentId: "fresh" });
+  expect(request).not.toHaveBeenCalledWith("skills.status", { agentId: "stale" });
 });

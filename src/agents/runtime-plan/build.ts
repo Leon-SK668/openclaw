@@ -1,20 +1,12 @@
-/**
- * Builds prepared runtime plans consumed by embedded agent runs. A plan
- * centralizes provider hooks, auth, tool schema policy, transcript policy,
- * transport params, delivery, and observability for one attempt.
- */
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import type { TSchema } from "typebox";
-import type { ThinkLevel } from "../../auto-reply/thinking.js";
-import { isSilentReplyPayloadText, SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
-import { projectConfigOntoRuntimeSourceSnapshot } from "../../config/config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { hasReplyPayloadContent } from "../../interactive/payload.js";
-import { loadManifestMetadataSnapshot } from "../../plugins/manifest-contract-eligibility.js";
 import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
 import {
   resolveProviderRuntimePluginHandle,
   type ProviderRuntimePluginHandle,
 } from "../../plugins/provider-hook-runtime.js";
+import { resolveProviderModelProfilePolicy } from "../../plugins/provider-model-profiles.js";
 import type { ProviderRuntimeModel } from "../../plugins/provider-runtime-model.types.js";
 import {
   resolveProviderFollowupFallbackRoute,
@@ -22,31 +14,28 @@ import {
   resolveProviderTextTransforms,
   transformProviderSystemPrompt,
 } from "../../plugins/provider-runtime.js";
+import { resolveCompatibleCyberAccessProgram } from "../../shared/model-access-program.js";
+import { recordAccessProgramFallback } from "../access-program-fallback.js";
 import { resolvePreparedExtraParams } from "../embedded-agent-runner/extra-params.js";
 import { classifyEmbeddedAgentRunResultForModelFallback } from "../embedded-agent-runner/result-fallback-classifier.js";
 import {
   logProviderToolSchemaDiagnostics,
   normalizeProviderToolSchemas,
 } from "../embedded-agent-runner/tool-schema-runtime.js";
+import { resolveModelCyberAccessProgramDefault } from "../model-catalog-access-programs.js";
+import { prepareCandidateModelProfile } from "../model-profile-selection.js";
 import type { AgentTool } from "../runtime/index.js";
 import { resolveTranscriptPolicy } from "../transcript-policy.js";
 import { buildAgentRuntimeAuthPlan } from "./auth.js";
 import type {
   AgentRuntimeDeliveryPlan,
-  AgentRuntimeOutcomePlan,
   AgentRuntimePlan,
   BuildAgentRuntimeDeliveryPlanParams,
   BuildAgentRuntimePlanParams,
 } from "./types.js";
 
-function formatResolvedRef(params: { provider: string; modelId: string }): string {
-  return `${params.provider}/${params.modelId}`;
-}
-
 function asOpenClawConfig(value: unknown): OpenClawConfig | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as OpenClawConfig)
-    : undefined;
+  return asOptionalRecord(value) as OpenClawConfig | undefined;
 }
 
 function asProviderRuntimeModel(
@@ -55,65 +44,52 @@ function asProviderRuntimeModel(
   return value !== undefined ? (value as ProviderRuntimeModel) : undefined;
 }
 
-function asThinkLevel(value: BuildAgentRuntimePlanParams["thinkingLevel"]): ThinkLevel | undefined {
-  return value !== undefined ? (value as ThinkLevel) : undefined;
+type RuntimePlanMetadataParams = BuildAgentRuntimeDeliveryPlanParams & {
+  metadataSnapshot?: BuildAgentRuntimePlanParams["metadataSnapshot"];
+};
+type ToolContextOverrides = Parameters<AgentRuntimePlan["tools"]["logDiagnostics"]>[1];
+
+function resolvePreparedMetadataSnapshot(
+  params: RuntimePlanMetadataParams,
+): PluginMetadataSnapshot | undefined {
+  return params.metadataSnapshot as PluginMetadataSnapshot | undefined;
 }
 
-function isProviderRuntimePluginHandle(
-  value: BuildAgentRuntimePlanParams["providerRuntimeHandle"] | ProviderRuntimePluginHandle,
-): value is ProviderRuntimePluginHandle {
-  return value !== undefined && "plugin" in value;
-}
-
-function resolveProviderRuntimeHandleForPlugins(params: {
-  provider: string;
-  modelId?: string;
-  config?: OpenClawConfig;
-  workspaceDir?: string;
-  runtimeHandle?: BuildAgentRuntimePlanParams["providerRuntimeHandle"];
-  resolveWhenMissing?: boolean;
-}): ProviderRuntimePluginHandle | undefined {
+export function resolvePreparedProviderRuntimeHandle(
+  params: RuntimePlanMetadataParams,
+): ProviderRuntimePluginHandle & { modelId: string; prepared: true } {
   if (
-    isProviderRuntimePluginHandle(params.runtimeHandle) &&
-    (params.runtimeHandle.plugin ||
-      !params.modelId ||
-      params.runtimeHandle.modelId === params.modelId)
+    params.providerRuntimeHandle?.prepared === true &&
+    params.providerRuntimeHandle.provider === params.provider &&
+    params.providerRuntimeHandle.modelId === params.modelId &&
+    params.providerRuntimeHandle.workspaceDir === params.workspaceDir
   ) {
-    return params.runtimeHandle;
+    return params.providerRuntimeHandle as ProviderRuntimePluginHandle & {
+      modelId: string;
+      prepared: true;
+    };
   }
-  if (!params.runtimeHandle && !params.resolveWhenMissing) {
-    return undefined;
-  }
-  return resolveProviderRuntimePluginHandle({
-    provider: params.runtimeHandle?.provider ?? params.provider,
+  const metadataSnapshot = resolvePreparedMetadataSnapshot(params);
+  return {
+    ...resolveProviderRuntimePluginHandle({
+      provider: params.provider,
+      modelId: params.modelId,
+      config: asOpenClawConfig(params.config),
+      workspaceDir: params.workspaceDir,
+      env: process.env,
+      ...(metadataSnapshot ? { pluginMetadataSnapshot: metadataSnapshot } : {}),
+    }),
     modelId: params.modelId,
-    config: asOpenClawConfig(params.runtimeHandle?.config) ?? params.config,
-    workspaceDir: params.runtimeHandle?.workspaceDir ?? params.workspaceDir,
-    env: params.runtimeHandle?.env ?? process.env,
-    applyAutoEnable: params.runtimeHandle?.applyAutoEnable,
-    bundledProviderVitestCompat: params.runtimeHandle?.bundledProviderVitestCompat,
-  });
+    prepared: true,
+  };
 }
 
-/** Build delivery-specific runtime decisions for one provider/model. */
 export function buildAgentRuntimeDeliveryPlan(
   params: BuildAgentRuntimeDeliveryPlanParams,
 ): AgentRuntimeDeliveryPlan {
   const config = asOpenClawConfig(params.config);
-  const providerRuntimeHandle = resolveProviderRuntimeHandleForPlugins({
-    provider: params.provider,
-    modelId: params.modelId,
-    config,
-    workspaceDir: params.workspaceDir,
-    runtimeHandle: params.providerRuntimeHandle,
-  });
+  const providerRuntimeHandle = resolvePreparedProviderRuntimeHandle(params);
   return {
-    isSilentPayload(payload): boolean {
-      return (
-        isSilentReplyPayloadText(payload.text, SILENT_REPLY_TOKEN) &&
-        !hasReplyPayloadContent({ ...payload, text: undefined }, { trimText: true })
-      );
-    },
     resolveFollowupRoute(routeParams) {
       return resolveProviderFollowupFallbackRoute({
         provider: params.provider,
@@ -137,51 +113,58 @@ export function buildAgentRuntimeDeliveryPlan(
   };
 }
 
-/** Build run-outcome classification hooks for model fallback decisions. */
-export function buildAgentRuntimeOutcomePlan(): AgentRuntimeOutcomePlan {
-  return {
-    classifyRunResult: classifyEmbeddedAgentRunResultForModelFallback,
-  };
-}
-
-/** Build the complete runtime plan for an embedded agent attempt. */
 export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): AgentRuntimePlan {
   const config = asOpenClawConfig(params.config);
   const model = asProviderRuntimeModel(params.model);
   const modelApi = params.modelApi ?? params.model?.api ?? undefined;
   const transport = params.resolvedTransport;
-  const toolPlanningConfig = config ? projectConfigOntoRuntimeSourceSnapshot(config) : undefined;
-  let toolPlanningMetadataSnapshot: PluginMetadataSnapshot | undefined;
-  const loadToolPlanningMetadataSnapshot = () => {
-    // Metadata is process-stable for one run; load lazily because many attempts
-    // never need prepared tool planning.
-    toolPlanningMetadataSnapshot ??= loadManifestMetadataSnapshot({
-      config: toolPlanningConfig,
-      ...(params.workspaceDir ? { workspaceDir: params.workspaceDir } : {}),
-      env: process.env,
+  const harness = params.harnessRuntime ?? params.harnessId ?? "openclaw";
+  const toolPlanningMetadataSnapshot = resolvePreparedMetadataSnapshot(params);
+  const preparedPlanning = toolPlanningMetadataSnapshot
+    ? { metadataSnapshot: toolPlanningMetadataSnapshot }
+    : undefined;
+  const providerRuntimeHandleForPlugins = resolvePreparedProviderRuntimeHandle(params);
+  // The profile and its lowering policy share one captured owner; absent policy is final too.
+  const profilePolicy = params.preparedModelProfile
+    ? params.preparedModelProfile.policy
+    : resolveProviderModelProfilePolicy({
+        provider: params.provider,
+        runtimeHandle: providerRuntimeHandleForPlugins,
+      });
+  // Native startup may defer its prompt profile; the original selected transport
+  // still needs its own defaults before native prompt selection can change owners.
+  const transportProfile =
+    params.preparedModelProfile?.modelProfile ??
+    params.modelProfile ??
+    prepareCandidateModelProfile({
+      provider: params.provider,
+      modelId: params.modelId,
+      wireModelId: params.model?.id,
+      modelParams: params.model?.params,
+      runtime: harness,
+      policy: profilePolicy,
+    }).modelProfile;
+  const modelProfile = Object.hasOwn(params, "modelProfile")
+    ? params.modelProfile
+    : transportProfile;
+  const auth =
+    params.preparedAuthPlan ??
+    buildAgentRuntimeAuthPlan({
+      provider: params.provider,
+      modelId: params.modelId,
+      authProfileProvider: params.authProfileProvider,
+      authProfileMode: params.authProfileMode,
+      sessionAuthProfileId: params.sessionAuthProfileId,
+      sessionAuthProfileSource: params.sessionAuthProfileSource,
+      sessionAuthProfileCandidateIds: params.sessionAuthProfileCandidateIds,
+      modelRoute: params.modelRoute,
+      config,
+      workspaceDir: params.workspaceDir,
+      metadataSnapshot: toolPlanningMetadataSnapshot,
+      harnessId: params.harnessId,
+      harnessRuntime: params.harnessRuntime,
+      allowHarnessAuthProfileForwarding: params.allowHarnessAuthProfileForwarding,
     });
-    return toolPlanningMetadataSnapshot;
-  };
-  const providerRuntimeHandleForPlugins = resolveProviderRuntimeHandleForPlugins({
-    provider: params.provider,
-    modelId: params.modelId,
-    config,
-    workspaceDir: params.workspaceDir,
-    runtimeHandle: params.providerRuntimeHandle,
-    resolveWhenMissing: true,
-  });
-  const auth = buildAgentRuntimeAuthPlan({
-    provider: params.provider,
-    authProfileProvider: params.authProfileProvider,
-    authProfileMode: params.authProfileMode,
-    sessionAuthProfileId: params.sessionAuthProfileId,
-    sessionAuthProfileCandidateIds: params.sessionAuthProfileCandidateIds,
-    config,
-    workspaceDir: params.workspaceDir,
-    harnessId: params.harnessId,
-    harnessRuntime: params.harnessRuntime,
-    allowHarnessAuthProfileForwarding: params.allowHarnessAuthProfileForwarding,
-  });
   const resolvedRef = {
     provider: params.provider,
     modelId: params.modelId,
@@ -199,21 +182,15 @@ export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): Agen
     modelApi,
     model,
   };
-  const resolveToolContext = (overrides?: {
-    workspaceDir?: string;
-    modelApi?: string;
-    model?: BuildAgentRuntimePlanParams["model"];
-  }) => ({
+  const resolveToolContext = (overrides?: ToolContextOverrides) => ({
     ...toolContext,
     ...(overrides?.workspaceDir !== undefined ? { workspaceDir: overrides.workspaceDir } : {}),
     ...(overrides?.modelApi !== undefined ? { modelApi: overrides.modelApi } : {}),
     ...(overrides?.model !== undefined ? { model: asProviderRuntimeModel(overrides.model) } : {}),
   });
-  const resolveTranscriptRuntimePolicy = (overrides?: {
-    workspaceDir?: string;
-    modelApi?: string;
-    model?: BuildAgentRuntimePlanParams["model"];
-  }) =>
+  const resolveTranscriptRuntimePolicy = (
+    overrides?: Parameters<AgentRuntimePlan["transcript"]["resolvePolicy"]>[0],
+  ) =>
     resolveTranscriptPolicy({
       provider: params.provider,
       modelId: params.modelId,
@@ -226,32 +203,56 @@ export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): Agen
     });
   const resolveTransportExtraParams = (
     overrides: Parameters<AgentRuntimePlan["transport"]["resolveExtraParams"]>[0] = {},
-  ) =>
-    resolvePreparedExtraParams({
+  ) => {
+    const extraParams = resolvePreparedExtraParams({
       cfg: config,
+      transportConfig: asOpenClawConfig(params.transportConfig),
       provider: params.provider,
       modelId: params.modelId,
       agentDir: params.agentDir,
       workspaceDir: overrides.workspaceDir ?? params.workspaceDir,
       extraParamsOverride: overrides.extraParamsOverride ?? params.extraParamsOverride,
-      thinkingLevel: asThinkLevel(overrides.thinkingLevel ?? params.thinkingLevel),
+      thinkingLevel: overrides.thinkingLevel ?? params.thinkingLevel,
       agentId: overrides.agentId ?? params.agentId,
       model: asProviderRuntimeModel(overrides.model) ?? model,
       resolvedTransport: overrides.resolvedTransport ?? transport,
       providerRuntimeHandle: providerRuntimeHandleForPlugins,
+      modelProfile: transportProfile,
+      profilePolicy,
+      auth: auth.selectedAuthMode
+        ? { mode: auth.selectedAuthMode, authFlow: auth.selectedAuthFlow }
+        : undefined,
     });
+    if (Object.hasOwn(extraParams, "accessPrograms")) {
+      const selected = asOptionalRecord(extraParams.accessPrograms)?.cyber;
+      if (selected === "standard" || selected === "daybreak_blue" || selected === "daybreak_red") {
+        const cyber = resolveCompatibleCyberAccessProgram(
+          params.cyberAccessPrograms,
+          selected,
+          params.permittedCyberAccessPrograms,
+        );
+        if (cyber !== undefined && cyber !== selected) {
+          const prepared = { ...extraParams, accessPrograms: { cyber } };
+          recordAccessProgramFallback(prepared, selected, cyber);
+          return prepared;
+        }
+      }
+      return extraParams;
+    }
+    const cyber = resolveModelCyberAccessProgramDefault({
+      config,
+      agentId: overrides.agentId ?? params.agentId,
+      provider: params.provider,
+      modelId: params.modelId,
+      runtimeId: params.harnessRuntime ?? params.harnessId ?? "openclaw",
+      route: auth.modelRoute,
+      advertised: params.cyberAccessPrograms,
+      permitted: params.permittedCyberAccessPrograms,
+    });
+    return cyber === undefined ? extraParams : { ...extraParams, accessPrograms: { cyber } };
+  };
   let memoizedTranscriptPolicy: ReturnType<typeof resolveTranscriptRuntimePolicy> | undefined;
   let memoizedTransportExtraParams: ReturnType<typeof resolveTransportExtraParams> | undefined;
-  const resolveDefaultTranscriptPolicy = () => {
-    // Default getters are memoized, while override resolvers remain fresh for
-    // callers that intentionally vary workspace/model details.
-    memoizedTranscriptPolicy ??= resolveTranscriptRuntimePolicy();
-    return memoizedTranscriptPolicy;
-  };
-  const resolveDefaultTransportExtraParams = () => {
-    memoizedTransportExtraParams ??= resolveTransportExtraParams();
-    return memoizedTransportExtraParams;
-  };
   const providerTextTransforms = resolveProviderTextTransforms({
     provider: params.provider,
     config,
@@ -259,65 +260,49 @@ export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): Agen
     env: process.env,
     runtimeHandle: providerRuntimeHandleForPlugins,
   });
+  const systemPromptParams = <
+    Context extends Parameters<AgentRuntimePlan["prompt"]["resolveSystemPromptContribution"]>[0],
+  >(
+    context: Context,
+  ) => ({
+    provider: params.provider,
+    config,
+    workspaceDir: context.workspaceDir ?? params.workspaceDir,
+    runtimeHandle: providerRuntimeHandleForPlugins,
+    context: { ...context, config: asOpenClawConfig(context.config) },
+  });
 
   return {
     resolvedRef,
+    modelProfile,
     providerRuntimeHandle: providerRuntimeHandleForPlugins,
     auth,
     prompt: {
       provider: params.provider,
       modelId: params.modelId,
       textTransforms: providerTextTransforms,
-      resolveSystemPromptContribution(context) {
+      resolveSystemPromptContribution(context, prepared) {
         return resolveProviderSystemPromptContribution({
-          provider: params.provider,
-          config,
-          workspaceDir: context.workspaceDir ?? params.workspaceDir,
-          runtimeHandle: providerRuntimeHandleForPlugins,
-          context: {
-            ...context,
-            config: asOpenClawConfig(context.config),
-          },
+          ...systemPromptParams(context),
+          modelProfile: prepared ? prepared.modelProfile : modelProfile,
         });
       },
       transformSystemPrompt(context) {
-        return transformProviderSystemPrompt({
-          provider: params.provider,
-          config,
-          workspaceDir: context.workspaceDir ?? params.workspaceDir,
-          runtimeHandle: providerRuntimeHandleForPlugins,
-          context: {
-            ...context,
-            config: asOpenClawConfig(context.config),
-          },
-        });
+        return transformProviderSystemPrompt(systemPromptParams(context));
       },
     },
     tools: {
-      preparedPlanning: {
-        loadMetadataSnapshot: loadToolPlanningMetadataSnapshot,
-      },
+      preparedPlanning,
       normalize<TSchemaType extends TSchema = TSchema, TResult = unknown>(
         tools: AgentTool<TSchemaType, TResult>[],
-        overrides?: {
-          workspaceDir?: string;
-          modelApi?: string;
-          model?: BuildAgentRuntimePlanParams["model"];
-        },
+        overrides?: ToolContextOverrides,
       ): AgentTool<TSchemaType, TResult>[] {
         return normalizeProviderToolSchemas({
           ...resolveToolContext(overrides),
           tools,
         });
       },
-      logDiagnostics(
-        tools: AgentTool[],
-        overrides?: {
-          workspaceDir?: string;
-          modelApi?: string;
-          model?: BuildAgentRuntimePlanParams["model"];
-        },
-      ): void {
+      logDiagnostics(tools: AgentTool[], overrides?: ToolContextOverrides): void {
         logProviderToolSchemaDiagnostics({
           ...resolveToolContext(overrides),
           tools,
@@ -325,8 +310,9 @@ export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): Agen
       },
     },
     transcript: {
+      // Default getters memoize; override resolvers intentionally remain fresh.
       get policy() {
-        return resolveDefaultTranscriptPolicy();
+        return (memoizedTranscriptPolicy ??= resolveTranscriptRuntimePolicy());
       },
       resolvePolicy: resolveTranscriptRuntimePolicy,
     },
@@ -334,24 +320,17 @@ export function buildAgentRuntimePlan(params: BuildAgentRuntimePlanParams): Agen
       ...params,
       providerRuntimeHandle: providerRuntimeHandleForPlugins,
     }),
-    outcome: buildAgentRuntimeOutcomePlan(),
+    outcome: { classifyRunResult: classifyEmbeddedAgentRunResultForModelFallback },
     transport: {
       get extraParams() {
-        return resolveDefaultTransportExtraParams();
+        return (memoizedTransportExtraParams ??= resolveTransportExtraParams());
       },
       resolveExtraParams: resolveTransportExtraParams,
     },
     observability: {
-      resolvedRef: formatResolvedRef({
-        provider: params.provider,
-        modelId: params.modelId,
-      }),
-      provider: params.provider,
-      modelId: params.modelId,
-      ...(modelApi ? { modelApi } : {}),
-      ...(params.harnessId ? { harnessId: params.harnessId } : {}),
+      ...resolvedRef,
+      resolvedRef: `${params.provider}/${params.modelId}`,
       ...(auth.forwardedAuthProfileId ? { authProfileId: auth.forwardedAuthProfileId } : {}),
-      ...(transport ? { transport } : {}),
     },
   };
 }

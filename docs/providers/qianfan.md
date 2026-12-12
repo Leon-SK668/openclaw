@@ -14,22 +14,24 @@ Qianfan is Baidu's MaaS platform: a unified, OpenAI-compatible API that routes r
 | Auth          | `QIANFAN_API_KEY`                        |
 | API           | OpenAI-compatible (`openai-completions`) |
 | Base URL      | `https://qianfan.baidubce.com/v2`        |
-| Default model | `qianfan/deepseek-v3.2`                  |
+| Default model | `qianfan/deepseek-v4-pro`                |
 
 ## Install plugin
 
-Install the official plugin, then restart Gateway:
+Install the official plugin:
 
 ```bash
 openclaw plugins install @openclaw/qianfan-provider
-openclaw gateway restart
 ```
+
+Installation applies to a running Gateway automatically; otherwise it takes effect
+on the next startup. See [Apply changes and inspect](/plugins/manage-plugins#apply-changes-and-inspect).
 
 ## Getting started
 
 <Steps>
   <Step title="Create a Baidu Cloud account">
-    Sign up or log in at the [Qianfan Console](https://console.bce.baidu.com/qianfan/ais/console/apiKey) and ensure you have Qianfan API access enabled.
+    Sign up or log in at the [Qianfan Console](https://console.bce.baidu.com/qianfan/ais/console/apiKey) and enable Qianfan API access.
   </Step>
   <Step title="Generate an API key">
     Create a new application or select an existing one, then generate an API key. Baidu Cloud keys use the `bce-v3/ALTAK-...` format.
@@ -41,7 +43,7 @@ openclaw gateway restart
 
     Non-interactive runs read the key from `--qianfan-api-key <key>` or
     `QIANFAN_API_KEY`. Onboarding writes the provider config, adds the
-    `QIANFAN` alias for the default model, and sets `qianfan/deepseek-v3.2`
+    `QIANFAN` alias for the default model, and sets `qianfan/deepseek-v4-pro`
     as the default model when none is configured.
 
   </Step>
@@ -52,14 +54,45 @@ openclaw gateway restart
   </Step>
 </Steps>
 
+## Memory embeddings
+
+Select `qianfan` as the memory embedding provider to apply its model-specific
+request limits. Existing configurations using `openai-compatible` for Qianfan
+should change `memory.search.provider` to `qianfan`; keep their endpoint and key.
+
+```json5
+{
+  memory: {
+    search: {
+      provider: "qianfan",
+      model: "bge-large-zh",
+    },
+  },
+}
+```
+
+The plugin reuses your configured Qianfan connection and resolves credentials
+from your saved profile or `QIANFAN_API_KEY`. An explicit remote API key or
+Authorization header takes precedence; a different remote endpoint requires
+its own credentials. It limits each memory
+embedding request to 16 inputs for `bge-large-zh`, `bge-large-en`, and
+`Embedding-V1`, following [Baidu's documented batch limits](https://ai.baidu.com/ai-doc/WENXINWORKSHOP/Ultiovtgu).
+Other models retain the compatible transport's existing batching behavior.
+
 ## Built-in catalog
 
-| Model ref                            | Input       | Context | Max output | Reasoning | Notes         |
-| ------------------------------------ | ----------- | ------- | ---------- | --------- | ------------- |
-| `qianfan/deepseek-v3.2`              | text        | 98,304  | 32,768     | Yes       | Default model |
-| `qianfan/ernie-5.0-thinking-preview` | text, image | 119,000 | 64,000     | Yes       | Multimodal    |
+| Model ref                            | Input       | Context   | Max output | Reasoning | Notes                                                                      |
+| ------------------------------------ | ----------- | --------- | ---------- | --------- | -------------------------------------------------------------------------- |
+| `qianfan/deepseek-v4-pro`            | text        | 1,000,000 | 393,216    | Yes       | Current DeepSeek flagship                                                  |
+| `qianfan/ernie-5.1`                  | text        | 128,000   | 65,536     | No        | Latest ERNIE text flagship                                                 |
+| `qianfan/ernie-5.0`                  | text, image | 128,000   | 65,536     | Yes       | Current multimodal and thinking model                                      |
+| `qianfan/deepseek-v3.2`              | text        | 128,000   | 32,768     | No        | Deprecated onboarding compatibility default; replaced by `deepseek-v4-pro` |
+| `qianfan/ernie-5.0-thinking-preview` | text, image | 128,000   | 65,536     | Yes       | Deprecated alias; replaced by `ernie-5.0`                                  |
 
 The catalog is static; there is no live model discovery.
+
+Setup saves connection settings and aliases without copying generated catalog rows into your config.
+Explicit `models.mode: "replace"` keeps catalog seeding enabled; custom model rows stay intact.
 
 <Tip>
 You only need to override `models.providers.qianfan` when you need a custom base URL or model metadata.
@@ -67,14 +100,16 @@ You only need to override `models.providers.qianfan` when you need a custom base
 
 ## Config example
 
+This example explicitly selects the current DeepSeek flagship, which is also the model onboarding sets as the default.
+
 ```json5
 {
-  env: { QIANFAN_API_KEY: "bce-v3/ALTAK-..." },
+  env: { vars: { QIANFAN_API_KEY: "bce-v3/ALTAK-..." } },
   agents: {
     defaults: {
-      model: { primary: "qianfan/deepseek-v3.2" },
+      model: { primary: "qianfan/deepseek-v4-pro" },
       models: {
-        "qianfan/deepseek-v3.2": { alias: "QIANFAN" },
+        "qianfan/deepseek-v4-pro": { alias: "QIANFAN" },
       },
     },
   },
@@ -85,22 +120,18 @@ You only need to override `models.providers.qianfan` when you need a custom base
         api: "openai-completions",
         models: [
           {
-            id: "deepseek-v3.2",
-            name: "DEEPSEEK V3.2",
+            id: "deepseek-v4-pro",
+            name: "DeepSeek V4 Pro",
             reasoning: true,
             input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: 98304,
-            maxTokens: 32768,
-          },
-          {
-            id: "ernie-5.0-thinking-preview",
-            name: "ERNIE-5.0-Thinking-Preview",
-            reasoning: true,
-            input: ["text", "image"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: 119000,
-            maxTokens: 64000,
+            cost: {
+              input: 1.771957,
+              output: 3.543915,
+              cacheRead: 0.147663,
+              cacheWrite: 0,
+            },
+            contextWindow: 1000000,
+            maxTokens: 393216,
           },
         ],
       },
@@ -110,7 +141,7 @@ You only need to override `models.providers.qianfan` when you need a custom base
 ```
 
 <Note>
-Model refs use the `qianfan/` prefix (for example `qianfan/deepseek-v3.2`).
+Model refs use the `qianfan/` prefix (for example `qianfan/deepseek-v4-pro`).
 </Note>
 
 <AccordionGroup>
@@ -119,7 +150,7 @@ Model refs use the `qianfan/` prefix (for example `qianfan/deepseek-v3.2`).
   </Accordion>
 
   <Accordion title="Troubleshooting">
-    - Ensure your API key starts with `bce-v3/ALTAK-` and has Qianfan API access enabled in the Baidu Cloud console.
+    - Check that your API key starts with `bce-v3/ALTAK-` and has Qianfan API access enabled in the Baidu Cloud console.
     - If models are not listed, confirm your account has the Qianfan service activated.
     - Only change the base URL if you use a custom endpoint or proxy.
 

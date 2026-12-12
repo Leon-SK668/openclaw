@@ -1,70 +1,60 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import { registerListener } from "../../../../src/shared/listeners.js";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
 import type {
+  AgentsFilesGetResult,
   AgentsFilesListResult,
   AgentsListResult,
-  ModelCatalogEntry,
-  SessionsListResult,
-  ToolsCatalogResult,
+  GatewayAgentRow,
   ToolsEffectiveResult,
 } from "../../api/types.ts";
+import { gatewayPresentationScope } from "../../app/gateway-presentation-scope.ts";
+import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
+import { hasOperatorReadAccess, hasOperatorSelfReadAccess } from "../../app/operator-access.ts";
+import { retryControlUiImport } from "../../app/stale-chunk-reload.ts";
+import { formatUiError } from "../format-error.ts";
+import type { GatewayConnectionSnapshot } from "../gateway-connection-lifecycle.ts";
 import {
   formatMissingOperatorReadScopeMessage,
   isMissingOperatorReadScopeError,
 } from "../gateway-errors.ts";
-import type { SessionCapability } from "../sessions/index.ts";
-import {
-  buildToolsEffectiveRequestKey,
-  loadToolsEffective as loadToolsEffectiveShared,
-  refreshVisibleToolsEffectiveForCurrentSession,
-  resetToolsEffectiveState,
-} from "./tools-effective.ts";
+import type { AgentCreationAttempt, AgentCreationResult } from "./creation-recovery.ts";
+import type { AgentsPanel } from "./panels.ts";
+import type { ToolsEffectiveModelState } from "./tools-effective.ts";
 
-export type AgentsPanel = "overview" | "files" | "tools" | "skills" | "channels" | "cron";
+export type { AgentsPanel } from "./panels.ts";
+export { watchAgentScope } from "./watch-agent-scope.ts";
 
-export type AgentsState = {
-  client: GatewayBrowserClient | null;
-  connected: boolean;
-  requestGeneration: number;
-  agentsLoading: boolean;
-  agentsError: string | null;
-  agentsList: AgentsListResult | null;
-  agentsSelectedId: string | null;
-  sessions: Pick<SessionCapability, "state">;
-  toolsCatalogLoading: boolean;
-  toolsCatalogLoadingAgentId?: string | null;
-  toolsCatalogError: string | null;
-  toolsCatalogResult: ToolsCatalogResult | null;
-  toolsEffectiveLoading: boolean;
-  toolsEffectiveLoadingKey?: string | null;
-  toolsEffectiveResultKey?: string | null;
-  toolsEffectiveError: string | null;
-  toolsEffectiveResult: ToolsEffectiveResult | null;
-  sessionKey?: string;
-  sessionsResult?: SessionsListResult | null;
-  chatModelCatalog?: ModelCatalogEntry[];
-  agentsPanel?: AgentsPanel;
-};
-
-export type AgentsConfigCapability = {
-  readonly state: { configFormDirty: boolean };
-  save: () => Promise<boolean>;
-  stageDefaultAgent: (agentId: string) => boolean;
-};
-
-type AgentGatewaySnapshot = {
-  client: GatewayBrowserClient | null;
-  connected: boolean;
-};
+export type AgentsState = ToolsEffectiveModelState &
+  AgentCapabilityState & {
+    requestGeneration: number;
+    agentsSelectedId: string | null;
+    sessionKey?: string;
+    agentsPanel?: AgentsPanel;
+  };
 
 type AgentGateway = {
-  readonly snapshot: AgentGatewaySnapshot;
-  subscribe: (listener: (snapshot: AgentGatewaySnapshot) => void) => () => void;
+  readonly snapshot: GatewayConnectionSnapshot &
+    Partial<Pick<ApplicationGatewaySnapshot, "hello" | "selfUser">>;
+  readonly connectionRevision?: number;
+  subscribe: (listener: (snapshot: AgentGateway["snapshot"]) => void) => () => void;
 };
+
+export type AgentReadOutcome<T> =
+  | { result: T | null; error?: never }
+  | { error: string; result?: never };
+
+type AgentRead<T> = ReturnType<typeof Promise.withResolvers<AgentReadOutcome<T> | null>>;
 
 type AgentFilesStatus = {
   list: AgentsFilesListResult | null;
-  loading: boolean;
-  error: string | null;
+  readonly loading: boolean;
+  read: Promise<AgentReadOutcome<AgentsFilesListResult> | null> | null;
+};
+
+type AgentFilesRequestStatus = AgentFilesStatus & {
+  request: AgentRead<AgentsFilesListResult> | null;
 };
 
 type AgentCapabilityState = {
@@ -73,192 +63,77 @@ type AgentCapabilityState = {
   agentsLoading: boolean;
   agentsError: string | null;
   agentsList: AgentsListResult | null;
+  pendingAgent?: GatewayAgentRow;
+  recentlyCreatedAgentId?: string;
 };
 
-export type AgentCapability = {
-  readonly state: AgentCapabilityState;
-  adoptList: (result: AgentsListResult, client: GatewayBrowserClient) => void;
-  ensureList: () => Promise<AgentsListResult | null>;
-  refreshList: () => Promise<AgentsListResult | null>;
-  files: (agentId: string | null | undefined) => AgentFilesStatus;
-  ensureFiles: (agentId: string) => Promise<AgentsFilesListResult | null>;
-  refreshFiles: (agentId: string) => Promise<AgentsFilesListResult | null>;
-  subscribe: (listener: (state: AgentCapabilityState) => void) => () => void;
-  dispose: () => void;
-};
+export type AgentCapability = ReturnType<typeof createAgentCapability>;
 
-async function loadAgentsList(client: GatewayBrowserClient): Promise<AgentsListResult> {
-  return client.request<AgentsListResult>("agents.list", {});
-}
-
-async function loadAgentFilesList(
-  client: GatewayBrowserClient,
-  agentId: string,
-): Promise<AgentsFilesListResult | null> {
-  return client.request<AgentsFilesListResult | null>("agents.files.list", { agentId });
-}
-
-function hasSelectedAgentMismatch(state: AgentsState, agentId: string): boolean {
-  return Boolean(state.agentsSelectedId && state.agentsSelectedId !== agentId);
-}
-
-function resolveToolsErrorMessage(
+async function resolveAgentReadErrorMessage(
   err: unknown,
-  target: "tools catalog" | "effective tools",
-): string {
+  target: "agent list" | "effective tools",
+): Promise<string> {
   return isMissingOperatorReadScopeError(err)
-    ? formatMissingOperatorReadScopeMessage(target)
-    : String(err);
+    ? await formatMissingOperatorReadScopeMessage(target, formatUiError(err))
+    : formatUiError(err);
 }
 
-export async function loadAgents(state: AgentsState) {
-  const client = state.client;
-  if (!client || !state.connected || state.agentsLoading) {
-    return;
-  }
-  const generation = state.requestGeneration;
-  const isCurrent = () =>
-    state.client === client && state.connected && state.requestGeneration === generation;
-  state.agentsLoading = true;
-  state.agentsError = null;
-  try {
-    const res = await loadAgentsList(client);
-    if (!isCurrent()) {
-      return;
-    }
-    state.agentsList = res;
-    const selected = state.agentsSelectedId;
-    if (!selected || !res.agents.some((entry) => entry.id === selected)) {
-      state.agentsSelectedId = res.defaultId ?? res.agents[0]?.id ?? null;
-    }
-  } catch (err) {
-    if (!isCurrent()) {
-      return;
-    }
-    if (isMissingOperatorReadScopeError(err)) {
-      state.agentsList = null;
-      state.agentsError = formatMissingOperatorReadScopeMessage("agent list");
-    } else {
-      state.agentsError = String(err);
-    }
-  } finally {
-    if (isCurrent()) {
-      state.agentsLoading = false;
-    }
-  }
-}
+export { buildToolsEffectiveRequestKey } from "./tools-effective.ts";
 
-export async function loadToolsCatalog(state: AgentsState, agentId: string) {
-  const resolvedAgentId = agentId.trim();
-  const client = state.client;
-  if (
-    !client ||
-    !state.connected ||
-    !resolvedAgentId ||
-    (state.toolsCatalogLoading && state.toolsCatalogLoadingAgentId === resolvedAgentId)
-  ) {
-    return;
-  }
-  const generation = state.requestGeneration;
-  const shouldIgnoreResponse = () =>
-    state.client !== client ||
-    state.requestGeneration !== generation ||
-    state.toolsCatalogLoadingAgentId !== resolvedAgentId ||
-    hasSelectedAgentMismatch(state, resolvedAgentId);
-  state.toolsCatalogLoading = true;
-  state.toolsCatalogLoadingAgentId = resolvedAgentId;
-  state.toolsCatalogError = null;
-  state.toolsCatalogResult = null;
-  try {
-    const res = await client.request<ToolsCatalogResult>("tools.catalog", {
-      agentId: resolvedAgentId,
-      includePlugins: true,
-    });
-    if (shouldIgnoreResponse()) {
-      return;
-    }
-    state.toolsCatalogResult = res;
-  } catch (err) {
-    if (shouldIgnoreResponse()) {
-      return;
-    }
-    state.toolsCatalogError = resolveToolsErrorMessage(err, "tools catalog");
-  } finally {
-    if (
-      state.client === client &&
-      state.requestGeneration === generation &&
-      state.toolsCatalogLoadingAgentId === resolvedAgentId
-    ) {
-      state.toolsCatalogLoadingAgentId = null;
-      state.toolsCatalogLoading = false;
-    }
-  }
-}
-
-export {
-  buildToolsEffectiveRequestKey,
-  refreshVisibleToolsEffectiveForCurrentSession,
-  resetToolsEffectiveState,
-};
-
-export async function loadToolsEffective(
-  state: AgentsState,
+export async function readToolsEffective(
+  client: GatewayBrowserClient,
   params: { agentId: string; sessionKey: string },
 ) {
-  const client = state.client;
-  const generation = state.requestGeneration;
-  await loadToolsEffectiveShared(state, params, {
-    isCurrent: () =>
-      state.client === client && state.connected && state.requestGeneration === generation,
-    ignoreResponse: (agentId, requestKey) =>
-      state.toolsEffectiveLoadingKey !== requestKey || hasSelectedAgentMismatch(state, agentId),
-    onError: (err) => resolveToolsErrorMessage(err, "effective tools"),
-  });
-}
-
-export async function setDefaultAgent(
-  config: AgentsConfigCapability,
-  agentId: string,
-  refreshAgents: () => Promise<unknown>,
-): Promise<void> {
-  const hadPendingConfigDraft = config.state.configFormDirty;
-  if (config.stageDefaultAgent(agentId)) {
-    if (!hadPendingConfigDraft && config.state.configFormDirty) {
-      const saved = await config.save();
-      if (saved) {
-        await refreshAgents();
-      }
-    }
+  try {
+    return await client.request<ToolsEffectiveResult>("tools.effective", params);
+  } catch (error) {
+    throw new Error(await resolveAgentReadErrorMessage(error, "effective tools"), { cause: error });
   }
 }
 
-function emptyAgentFilesStatus(): AgentFilesStatus {
-  return { list: null, loading: false, error: null };
+function emptyAgentFilesStatus(): AgentFilesRequestStatus {
+  return {
+    list: null,
+    get loading() {
+      return this.request !== null;
+    },
+    read: null,
+    request: null,
+  };
 }
 
-function normalizeAgentId(agentId: string | null | undefined): string | null {
-  const normalized = agentId?.trim();
-  return normalized ? normalized : null;
-}
-
-export function createAgentCapability(gateway: AgentGateway): AgentCapability {
+export function createAgentCapability(gateway: AgentGateway) {
+  let presentationKey = gatewayPresentationScope(gateway).key;
+  let agentsRequest: AgentRead<AgentsListResult> | null = null;
+  let listRead: Promise<AgentReadOutcome<AgentsListResult> | null> | null = null;
   const state: AgentCapabilityState = {
     client: gateway.snapshot.client,
-    connected: gateway.snapshot.connected,
-    agentsLoading: false,
+    connected: gateway.snapshot.phase === "connected",
+    get agentsLoading() {
+      return agentsRequest !== null;
+    },
     agentsError: null,
     agentsList: null,
   };
-  const files = new Map<string, AgentFilesStatus>();
-  const fileRequests = new Map<string, Promise<AgentsFilesListResult | null>>();
-  const fileRequestOwners = new Map<string, symbol>();
+  const files = new Map<string, AgentFilesRequestStatus>();
+  let pendingDeletions = new Set<string>();
   const listeners = new Set<(state: AgentCapabilityState) => void>();
   let disposed = false;
-  // Transport reconnects reuse the client object, so identity alone cannot
-  // stop pre-disconnect completions from repopulating capability state.
-  let requestGeneration = 0;
-  let agentsRequest: Promise<AgentsListResult | null> | null = null;
-  let agentsRequestOwner: symbol | null = null;
+  // Retain attempted identities until a response or config proves the write's outcome.
+  const creationAttempts = new Map<string, AgentCreationAttempt>();
+
+  const retireAgentsRequest = () => {
+    // A closed connection can leave its transport pending; release native readers immediately.
+    agentsRequest?.resolve(null);
+    agentsRequest = null;
+  };
+  const retireFileRequests = () => {
+    for (const status of files.values()) {
+      status.request?.resolve(null);
+      status.request = null;
+      status.read = null;
+    }
+  };
 
   const publish = () => {
     if (disposed) {
@@ -268,10 +143,7 @@ export function createAgentCapability(gateway: AgentGateway): AgentCapability {
       listener(state);
     }
   };
-  const isCurrentRequest = (client: GatewayBrowserClient, generation: number) =>
-    !disposed && state.connected && state.client === client && requestGeneration === generation;
-
-  const fileStatus = (agentId: string): AgentFilesStatus => {
+  const fileStatus = (agentId: string): AgentFilesRequestStatus => {
     const existing = files.get(agentId);
     if (existing) {
       return existing;
@@ -283,166 +155,297 @@ export function createAgentCapability(gateway: AgentGateway): AgentCapability {
 
   const loadList = async (force: boolean): Promise<AgentsListResult | null> => {
     const client = state.client;
-    if (!client || !state.connected) {
+    if (!client || !state.connected || disposed) {
       return state.agentsList;
     }
     if (agentsRequest && !force) {
-      return agentsRequest;
+      return (await agentsRequest.promise)?.result ?? null;
     }
-    state.agentsLoading = true;
-    state.agentsError = null;
-    publish();
-    const generation = requestGeneration;
-    const owner = Symbol();
-    agentsRequestOwner = owner;
-    const request = loadAgentsList(client)
-      .then((result) => {
-        const current = isCurrentRequest(client, generation) && agentsRequestOwner === owner;
-        if (current) {
-          state.agentsList = result;
-          state.agentsError = null;
-        }
-        return current ? result : null;
-      })
-      .catch((err: unknown) => {
-        if (isCurrentRequest(client, generation) && agentsRequestOwner === owner) {
-          state.agentsError = isMissingOperatorReadScopeError(err)
-            ? formatMissingOperatorReadScopeMessage("agent list")
-            : String(err);
-        }
-        return null;
-      })
-      .finally(() => {
-        const currentRequest = agentsRequestOwner === owner;
-        if (currentRequest) {
-          agentsRequest = null;
-          agentsRequestOwner = null;
-        }
-        if (currentRequest && isCurrentRequest(client, generation)) {
-          state.agentsLoading = false;
-          publish();
-        }
-      });
+    if (state.agentsList && !state.agentsError && !force) {
+      return state.agentsList;
+    }
+    const createdWhenRequested = state.recentlyCreatedAgentId;
+    retireAgentsRequest();
+    const request = Promise.withResolvers<AgentReadOutcome<AgentsListResult> | null>();
     agentsRequest = request;
-    return request;
+    listRead = request.promise;
+    state.agentsError = null;
+    const complete = (outcome: AgentReadOutcome<AgentsListResult>) => {
+      agentsRequest = null;
+      request.resolve(outcome);
+      publish();
+    };
+    publish();
+    void client
+      // New Session reads the placement policy from this roster instead of a second request.
+      .request<AgentsListResult>("agents.list", { includeSessionPlacement: true })
+      .then(
+        (result) => {
+          if (agentsRequest === request) {
+            if (
+              state.recentlyCreatedAgentId &&
+              state.recentlyCreatedAgentId !== createdWhenRequested &&
+              !result.agents.some((agent) => agent.id === state.recentlyCreatedAgentId)
+            ) {
+              // Keep the original caller awaiting the roster that includes the confirmed creation.
+              agentsRequest = null;
+              void loadList(true).then((refreshed) => request.resolve({ result: refreshed }));
+              return;
+            }
+            state.agentsList = result;
+            complete({ result });
+          }
+        },
+        async (err: unknown) => {
+          if (agentsRequest === request) {
+            const message = await resolveAgentReadErrorMessage(err, "agent list");
+            if (agentsRequest !== request) {
+              return;
+            }
+            if (isMissingOperatorReadScopeError(err)) {
+              state.agentsList = null;
+              retireFileRequests();
+              files.clear();
+            }
+            state.agentsError = message;
+            complete({ error: state.agentsError });
+          }
+        },
+      );
+    return (await request.promise)?.result ?? null;
   };
 
   const loadFiles = async (
     rawAgentId: string,
     force: boolean,
   ): Promise<AgentsFilesListResult | null> => {
-    const agentId = normalizeAgentId(rawAgentId);
+    const agentId = normalizeOptionalString(rawAgentId);
     const client = state.client;
-    if (!agentId || !client || !state.connected) {
+    if (!agentId || !client || !state.connected || disposed) {
       return agentId ? (files.get(agentId)?.list ?? null) : null;
     }
     const status = fileStatus(agentId);
     if (status.list && !force) {
       return status.list;
     }
-    const activeRequest = fileRequests.get(agentId);
-    if (activeRequest && !force) {
-      return activeRequest;
+    if (status.request && !force) {
+      return (await status.request.promise)?.result ?? null;
     }
-    status.loading = true;
-    status.error = null;
+    status.request?.resolve(null);
+    const request = Promise.withResolvers<AgentReadOutcome<AgentsFilesListResult> | null>();
+    status.request = request;
+    status.read = request.promise;
+    const complete = (outcome: AgentReadOutcome<AgentsFilesListResult>) => {
+      status.request = null;
+      request.resolve(outcome);
+      publish();
+    };
     publish();
-    const generation = requestGeneration;
-    const owner = Symbol();
-    fileRequestOwners.set(agentId, owner);
-    const request = loadAgentFilesList(client, agentId)
-      .then((result) => {
-        const current =
-          isCurrentRequest(client, generation) && fileRequestOwners.get(agentId) === owner;
-        if (current && result) {
-          status.list = result;
-          status.error = null;
+    void client.request<AgentsFilesListResult | null>("agents.files.list", { agentId }).then(
+      (result) => {
+        if (status.request === request) {
+          if (result) {
+            status.list = result;
+          }
+          complete({ result: status.list });
         }
-        return current ? status.list : null;
-      })
-      .catch((err: unknown) => {
-        if (isCurrentRequest(client, generation) && fileRequestOwners.get(agentId) === owner) {
-          status.error = String(err);
+      },
+      (err: unknown) => {
+        if (status.request === request) {
+          complete({ error: formatUiError(err) });
         }
-        return null;
-      })
-      .finally(() => {
-        const currentRequest = fileRequestOwners.get(agentId) === owner;
-        if (currentRequest) {
-          fileRequests.delete(agentId);
-          fileRequestOwners.delete(agentId);
-        }
-        if (currentRequest && isCurrentRequest(client, generation)) {
-          status.loading = false;
-          publish();
-        }
-      });
-    fileRequests.set(agentId, request);
-    return request;
+      },
+    );
+    return (await request.promise)?.result ?? null;
   };
 
+  const beginCreation = (agent: GatewayAgentRow) => {
+    const client = state.client;
+    if (!client || !state.connected || disposed || state.pendingAgent) {
+      return null;
+    }
+    const isCurrent = () =>
+      !disposed && state.client === client && state.connected && state.pendingAgent === agent;
+    const clear = () => {
+      if (state.pendingAgent === agent) {
+        state.pendingAgent = undefined;
+        publish();
+      }
+    };
+    state.pendingAgent = agent;
+    publish();
+    return {
+      isCurrent,
+      clear,
+    };
+  };
+
+  // Retire cached agent and file reads when connection or access authority changes.
   const stopGateway = gateway.subscribe((snapshot) => {
+    const hadList = state.agentsList !== null;
     const clientChanged = state.client !== snapshot.client;
+    const nextPresentationKey = gatewayPresentationScope(gateway).key;
+    const identityChanged = clientChanged || presentationKey !== nextPresentationKey;
+    presentationKey = nextPresentationKey;
+    const connected = snapshot.phase === "connected";
+    const connectionChanged = identityChanged || state.connected !== connected;
+    const accessLost = connected && !hasOperatorSelfReadAccess(snapshot.hello?.auth ?? null);
+    const filesAccessLost =
+      connected && files.size > 0 && !hasOperatorReadAccess(snapshot.hello?.auth ?? null);
     state.client = snapshot.client;
-    state.connected = snapshot.connected;
-    if (clientChanged || !snapshot.connected) {
-      requestGeneration += 1;
-      agentsRequest = null;
-      agentsRequestOwner = null;
-      fileRequests.clear();
-      fileRequestOwners.clear();
-    }
-    if (clientChanged || !snapshot.connected) {
-      files.clear();
-      state.agentsList = null;
-      state.agentsError = null;
-    }
-    if (clientChanged || !snapshot.connected) {
-      state.agentsLoading = false;
-      for (const status of files.values()) {
-        status.loading = false;
+    state.connected = connected;
+    if ((connectionChanged && (identityChanged || !connected)) || accessLost) {
+      pendingDeletions = new Set();
+      state.pendingAgent = undefined;
+      state.recentlyCreatedAgentId = undefined;
+      retireAgentsRequest();
+      retireFileRequests();
+      if (identityChanged || accessLost) {
+        files.clear();
+        state.agentsList = null;
+        state.agentsError = null;
+        listRead = null;
       }
     }
-    publish();
+    if (filesAccessLost) {
+      retireFileRequests();
+      files.clear();
+    }
+    if (connectionChanged || accessLost || filesAccessLost) {
+      publish();
+      if (connectionChanged && connected && !accessLost) {
+        if (!agentsRequest && (hadList || (identityChanged && listeners.size > 0))) {
+          void loadList(true);
+        }
+        if (!identityChanged) {
+          for (const [agentId, status] of files) {
+            if (status.list && !status.request) {
+              void loadFiles(agentId, true);
+            }
+          }
+        }
+      }
+    }
   });
 
   return {
     get state() {
       return state;
     },
-    adoptList(result, client) {
-      if (state.client !== client || !state.connected) {
-        return;
-      }
-      state.agentsList = result;
-      state.agentsError = null;
-      publish();
+    get listRead() {
+      return listRead;
     },
     ensureList: () => loadList(false),
     refreshList: () => loadList(true),
-    files(agentId) {
-      const normalized = normalizeAgentId(agentId);
+    isDeleting: (agentId: string) => pendingDeletions.has(agentId),
+    updateDeletions(change: (pending: Set<string>) => boolean) {
+      if (disposed || !change(pendingDeletions)) {
+        return false;
+      }
+      publish();
+      return true;
+    },
+    beginCreation,
+    async create(
+      name: string,
+      onStarted?: (agentId: string) => void,
+      identity?: { avatar?: string },
+    ): Promise<AgentCreationResult | null> {
+      const client = state.client;
+      if (!client || !state.connected || disposed || state.pendingAgent) {
+        return null;
+      }
+      const previous = creationAttempts.get(client.gatewayUrl);
+      const attempt = previous ?? {
+        agentId: `bot-${crypto.randomUUID()}`,
+        name,
+        ...(identity?.avatar ? { avatar: identity.avatar } : {}),
+      };
+      const { agentId } = attempt;
+      const pending = beginCreation({ id: agentId, name: attempt.name });
+      if (!pending) {
+        return null;
+      }
+      try {
+        // The UI can open a display-only chat immediately. Persistence still waits
+        // for the new agent's own inference route to pass verification.
+        onStarted?.(agentId);
+        const { createAgentInRoster, completeAgentCreation } = await retryControlUiImport(
+          () => import("./creation-recovery.runtime.ts"),
+        );
+        const created = await createAgentInRoster(
+          state,
+          () => loadList(false),
+          { client, attempt, previous: Boolean(previous), attempts: creationAttempts },
+          pending.isCurrent,
+        );
+        if (created) {
+          completeAgentCreation(state, pending, { id: created.agentId, name: created.name });
+        }
+        return created;
+      } finally {
+        pending.clear();
+      }
+    },
+    files(agentId: string | null | undefined): AgentFilesStatus {
+      const normalized = normalizeOptionalString(agentId);
       return normalized
         ? (files.get(normalized) ?? emptyAgentFilesStatus())
         : emptyAgentFilesStatus();
     },
-    ensureFiles: (agentId) => loadFiles(agentId, false),
-    refreshFiles: (agentId) => loadFiles(agentId, true),
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    invalidateFiles(agentIds: readonly (string | null | undefined)[]) {
+      let changed = false;
+      for (const agentId of normalizeUniqueTrimmedStringList(agentIds)) {
+        const status = files.get(agentId);
+        if (status) {
+          status.request?.resolve(null);
+          status.request = null;
+          files.delete(agentId);
+          changed = true;
+        }
+      }
+      if (changed) {
+        publish();
+      }
+    },
+    ensureFiles: (agentId: string) => loadFiles(agentId, false),
+    refreshFiles: (agentId: string) => loadFiles(agentId, true),
+    recordFile({ agentId, file }: AgentsFilesGetResult) {
+      const status = fileStatus(agentId);
+      if (!status.list) {
+        // Reconnect/config invalidation can clear the list while an editor
+        // remains open. Rebuild the full list after the confirmed operation.
+        void loadFiles(agentId, true);
+        return;
+      }
+      // A confirmed file result supersedes lists already in flight. Retain the
+      // full canonical list so their awaiting callers can still read it.
+      const entry = { ...file };
+      delete entry.content;
+      const entries = status.list.files;
+      status.list = {
+        ...status.list,
+        files: entries.some((existing) => existing.name === entry.name)
+          ? entries.map((existing) => (existing.name === entry.name ? entry : existing))
+          : [...entries, entry],
+      };
+      status.request?.resolve({ result: status.list });
+      status.request = null;
+      status.read = null;
+      publish();
+    },
+    subscribe(listener: (state: AgentCapabilityState) => void) {
+      return registerListener(listeners, listener);
     },
     dispose() {
       disposed = true;
-      requestGeneration += 1;
       stopGateway();
       listeners.clear();
-      fileRequests.clear();
-      fileRequestOwners.clear();
+      retireFileRequests();
       files.clear();
-      agentsRequest = null;
-      agentsRequestOwner = null;
-      state.agentsLoading = false;
+      creationAttempts.clear();
+      pendingDeletions.clear();
+      retireAgentsRequest();
     },
   };
 }

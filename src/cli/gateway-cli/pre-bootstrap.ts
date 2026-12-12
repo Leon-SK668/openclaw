@@ -1,13 +1,44 @@
-// Gateway startup checks that must run before shared CLI bootstrap can migrate state.
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import {
+  cloneEnvWithPlatformSemantics,
+  resetPublishedConfigRuntimeEnv,
+} from "../../config/config-env-vars.js";
+// Gateway config selection and guards that precede shared CLI state preparation.
 import { ALLOW_OLDER_BINARY_DESTRUCTIVE_ACTIONS_ENV } from "../../config/future-version-guard.js";
+import { GATEWAY_CONFIG_SELECTION_ENV_KEYS } from "../../config/gateway-env-selection.js";
+import { CONFIG_AUDIT_STORE_LABEL } from "../../config/io.audit.js";
+import { resolveStateDir } from "../../config/paths.js";
+import { describeConfigSnapshotInputChange } from "../../config/snapshot-inputs.js";
 import type { ConfigFileSnapshot } from "../../config/types.js";
-import type { RuntimeEnv } from "../../runtime.js";
+import {
+  clearFsSafeEnvFallback,
+  fsSafeEnvInput,
+  normalizeFsSafeNativeEnv,
+} from "../../infra/fs-safe-env.js";
+import { applyProcessEnvKeys } from "../../infra/process-env.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { ExitError, type RuntimeEnv } from "../../runtime.js";
+import {
+  withArtifactPreservingStateReads,
+  withLiveStateReads,
+} from "../../state/artifact-preserving-state-reads.js";
+import { replayInterruptedStateUpgrade } from "../../state/state-upgrade-replay.js";
+import { formatCliCommand } from "../command-format.js";
+import { measureGatewayBootstrapStep, recordGatewayBootstrapStep } from "../startup-trace.js";
 import type { GatewayRunPreBootstrapOptions } from "./future-config-guard.js";
 import { enforceGatewayRunFutureConfigGuard } from "./future-config-guard.js";
+import {
+  findGatewayRunFlagError,
+  type GatewayRunFlagOpts,
+  refuseGatewayRunOption,
+} from "./run-flag-checks.js";
+import type { GatewayRunOpts } from "./run-options.js";
 import { getGatewayRunRuntimeHooks } from "./runtime-hooks.js";
 
 type GatewayRunGuardParams = {
-  opts: GatewayRunPreBootstrapOptions;
+  opts: GatewayRunPreBootstrapOptions &
+    GatewayRunFlagOpts &
+    Pick<GatewayRunOpts, "allowUnconfigured" | "dev">;
   runtime: RuntimeEnv;
 };
 
@@ -24,10 +55,43 @@ type PreparedGatewayRunReset = {
 
 let selectedGatewayRunEnvironment: GatewayRunEnvironmentSelection | undefined;
 let appliedGatewayRunConfigEnvironment: GatewayRunEnvironmentSelection | undefined;
-let lastGuardedGatewayRunSnapshot: ConfigFileSnapshot | undefined;
-let preparedGatewayRunBootstrapSnapshot: ConfigFileSnapshot | undefined;
+let preparedGatewayRunBootstrap:
+  | (Pick<GatewayRunOpts, "allowUnconfigured" | "dev"> & {
+      snapshot: ConfigFileSnapshot;
+      pruneRecoveryImages?: import("../../state/state-upgrade-restore.js").StateUpgradeRecoveryCleanup;
+    })
+  | undefined;
 let preparedGatewayRunReset: PreparedGatewayRunReset | undefined;
 let gatewayRunTargetSelectedByConfig = false;
+
+export function getGatewayStartGuardErrors(params: {
+  allowUnconfigured?: boolean;
+  configExists: boolean;
+  mode: string | undefined;
+}): string[] {
+  if (
+    (params.allowUnconfigured ?? preparedGatewayRunBootstrap?.allowUnconfigured) ||
+    params.mode === "local" ||
+    (!params.configExists && preparedGatewayRunBootstrap?.dev)
+  ) {
+    return [];
+  }
+  if (!params.configExists) {
+    return [
+      `Missing config. Run \`${formatCliCommand("openclaw setup")}\` or set gateway.mode=local (or pass --allow-unconfigured).`,
+    ];
+  }
+  return [
+    params.mode === undefined
+      ? [
+          "Gateway start blocked: existing config is missing gateway.mode.",
+          "Treat this as suspicious or clobbered config.",
+          `Re-run \`${formatCliCommand("openclaw onboard --mode local")}\` or \`${formatCliCommand("openclaw setup")}\`, set gateway.mode=local manually, or pass --allow-unconfigured.`,
+        ].join(" ")
+      : `Gateway start blocked: set gateway.mode=local (current: ${params.mode}) or pass --allow-unconfigured.`,
+    `Config write audit: ${CONFIG_AUDIT_STORE_LABEL}`,
+  ];
+}
 
 async function pinGatewayRunRuntimePaths(): Promise<void> {
   const [{ pinRuntimePaths }, { pinConfigDir }] = await Promise.all([
@@ -37,27 +101,6 @@ async function pinGatewayRunRuntimePaths(): Promise<void> {
   pinRuntimePaths(process.env);
   pinConfigDir(process.env);
 }
-
-const GATEWAY_CONFIG_SELECTION_ENV_KEYS = new Set([
-  "ANDROID_DATA",
-  "HOME",
-  "HOMEDRIVE",
-  "HOMEPATH",
-  "OPENCLAW_AGENT_DIR",
-  "OPENCLAW_CONFIG_PATH",
-  "OPENCLAW_HOME",
-  "OPENCLAW_INCLUDE_ROOTS",
-  "OPENCLAW_NIX_MODE",
-  "OPENCLAW_OAUTH_DIR",
-  "OPENCLAW_PACKAGE_DIR",
-  "OPENCLAW_PROFILE",
-  "OPENCLAW_STATE_DIR",
-  "OPENCLAW_TEST_FAST",
-  "OPENCLAW_WORKSPACE_DIR",
-  "PI_CODING_AGENT_DIR",
-  "PREFIX",
-  "USERPROFILE",
-]);
 
 const GATEWAY_RESET_SELECTION_ENV_KEYS = new Set([
   ...GATEWAY_CONFIG_SELECTION_ENV_KEYS,
@@ -73,33 +116,6 @@ function snapshotGatewayConfigSelectionEnvironment(
   env: NodeJS.ProcessEnv,
 ): Record<string, string | undefined> {
   return Object.fromEntries([...GATEWAY_CONFIG_SELECTION_ENV_KEYS].map((key) => [key, env[key]]));
-}
-
-function restoreGatewayConfigSelectionEnvironment(
-  snapshot: Record<string, string | undefined>,
-): void {
-  for (const key of GATEWAY_CONFIG_SELECTION_ENV_KEYS) {
-    const value = snapshot[key];
-    if (value === undefined) {
-      delete process.env[key];
-    } else {
-      process.env[key] = value;
-    }
-  }
-}
-
-function resolveGatewayRunDotEnvPaths(params: {
-  env: NodeJS.ProcessEnv;
-  join: (...paths: string[]) => string;
-  resolve: (path: string) => string;
-  resolveConfigDir: (env: NodeJS.ProcessEnv) => string;
-  resolveStateDir: (env: NodeJS.ProcessEnv) => string;
-}): { additionalEnvPaths?: string[]; stateEnvPath: string } {
-  const stateEnvPath = params.join(params.resolveStateDir(params.env), ".env");
-  const configEnvPath = params.join(params.resolveConfigDir(params.env), ".env");
-  return params.resolve(stateEnvPath) === params.resolve(configEnvPath)
-    ? { stateEnvPath }
-    : { additionalEnvPaths: [configEnvPath], stateEnvPath };
 }
 
 function resolveInvocationDestructiveOverride(): string | undefined {
@@ -123,6 +139,7 @@ function restoreGatewayEnvChanges(params: {
   after: Record<string, string | undefined>;
   preservedKeys?: ReadonlySet<string>;
 }): void {
+  clearFsSafeEnvFallback(process.env);
   const keys = new Set([...Object.keys(params.before), ...Object.keys(params.after)]);
   for (const key of keys) {
     const preservedKey = process.platform === "win32" ? key.toUpperCase() : key;
@@ -139,6 +156,7 @@ function restoreGatewayEnvChanges(params: {
       process.env[key] = previous;
     }
   }
+  normalizeFsSafeNativeEnv(process.env);
 }
 
 function restoreSupersededGatewaySelectionEnv(params: {
@@ -147,7 +165,7 @@ function restoreSupersededGatewaySelectionEnv(params: {
 }): void {
   restoreGatewayEnvChanges({
     before: params.beforeCurrentPass,
-    after: { ...process.env },
+    after: { ...fsSafeEnvInput(process.env) },
     preservedKeys: GATEWAY_CONFIG_SELECTION_ENV_KEYS,
   });
   if (params.environmentSelection) {
@@ -177,29 +195,57 @@ function restoreAppliedGatewayRunConfigEnvironment(preserveSelection = true): vo
 async function readGuardedGatewayRunConfig(
   params: GatewayRunGuardParams,
 ): Promise<ConfigFileSnapshot | null> {
-  const { readConfigFileSnapshot } = await import("../../config/config.js");
-  const snapshot = await readConfigFileSnapshot({ isolateEnv: true, observe: false });
-  return enforceGatewayRunFutureConfigGuard({
-    opts: params.opts,
-    runtime: params.runtime,
-    snapshot,
-  })
-    ? snapshot
-    : null;
+  const { createConfigIO } = await measureGatewayBootstrapStep(
+    "cli.environment.config-import",
+    () => import("../../config/io.factory.js"),
+  );
+  return await withLiveStateReads(() =>
+    withArtifactPreservingStateReads(async () => {
+      const current = await measureGatewayBootstrapStep("cli.environment.config-read", () =>
+        createConfigIO({
+          env: cloneEnvWithPlatformSemantics(process.env),
+          observe: false,
+          pluginValidation: "core-only",
+          measure: (name, run) => measureGatewayBootstrapStep(`cli.environment.${name}`, run),
+        }).readConfigFileSnapshot(),
+      );
+      const guard = (snapshot: ConfigFileSnapshot) =>
+        enforceGatewayRunFutureConfigGuard({ ...params, snapshot });
+      if (!(await guard(current))) {
+        return null;
+      }
+      const recovery = await measureGatewayBootstrapStep("cli.environment.config-recovery", () =>
+        createConfigIO({
+          configPath: current.path,
+          env: cloneEnvWithPlatformSemantics(process.env),
+          observe: false,
+          pluginValidation: "core-only",
+          measure: (name, run) => measureGatewayBootstrapStep(`cli.environment.${name}`, run),
+        }).prepareConfigRecovery(current),
+      );
+      return recovery ? ((await guard(recovery.snapshot)) ? recovery.snapshot : null) : current;
+    }),
+  );
 }
 
-async function isSameGatewayRunConfigSnapshot(
+function describeGatewayRunConfigChange(
   expected: ConfigFileSnapshot,
   current: ConfigFileSnapshot,
-  options: { allowPathChange?: boolean } = {},
-): Promise<boolean> {
-  const { hashRuntimeConfigValue } = await import("../../config/runtime-snapshot.js");
-  return (
-    (options.allowPathChange || current.path === expected.path) &&
-    current.exists === expected.exists &&
-    (current.hash ?? current.raw) === (expected.hash ?? expected.raw) &&
-    hashRuntimeConfigValue(current.sourceConfig) === hashRuntimeConfigValue(expected.sourceConfig)
-  );
+  {
+    currentValidatesPlugins,
+    ...options
+  }: { allowPathChange?: boolean; currentValidatesPlugins?: boolean } = {},
+): string | undefined {
+  // Selection checks only the core schema. When `current` also checked plugin schemas, the same
+  // authored config can fail them without changing; the config guard then names each issue.
+  const failsPluginSchemas = currentValidatesPlugins === true && expected.valid && !current.valid;
+  return current.valid !== expected.valid && !failsPluginSchemas
+    ? "config validity changed"
+    : describeConfigSnapshotInputChange(expected, current, {
+        ...options,
+        // Invalid reset admission pins the selected target and authored revision.
+        compareResolvedConfig: current.valid,
+      });
 }
 
 function resolveGatewayConfigSelectionDeclarationSignature(
@@ -213,66 +259,28 @@ function resolveGatewayConfigSelectionDeclarationSignature(
   );
 }
 
-async function recoverGuardedGatewayRunConfig(
-  params: GatewayRunGuardParams & { restoreSuspicious: boolean },
-): Promise<ConfigFileSnapshot | null> {
-  const { readConfigFileSnapshot } = await import("../../config/config.js");
-  let recoveryAllowed = true;
-  const recoveredSnapshot = await readConfigFileSnapshot({
-    isolateEnv: true,
-    recoverSuspicious: true,
-    allowSuspiciousRecovery: (config, current) => {
-      recoveryAllowed = enforceGatewayRunFutureConfigGuard({
-        opts: params.opts,
-        runtime: params.runtime,
-        config: current,
-      });
-      if (recoveryAllowed) {
-        recoveryAllowed = enforceGatewayRunFutureConfigGuard({
-          opts: params.opts,
-          runtime: params.runtime,
-          config,
-        });
-      }
-      return params.restoreSuspicious && recoveryAllowed;
-    },
-  });
-  if (!recoveryAllowed) {
-    return null;
-  }
-  // Recovery can select a different config, so enforce the same guard again before migrations.
-  return enforceGatewayRunFutureConfigGuard({
-    opts: params.opts,
-    runtime: params.runtime,
-    snapshot: recoveredSnapshot,
-  })
-    ? recoveredSnapshot
-    : null;
-}
-
 async function guardGatewayRunSelectedConfig(
   params: GatewayRunGuardParams & {
     environmentSelection?: GatewayRunEnvironmentSelection;
-    recoverSuspicious: boolean;
-    restoreSuspicious: boolean;
   },
-): Promise<boolean> {
-  lastGuardedGatewayRunSnapshot = undefined;
+): Promise<ConfigFileSnapshot | null> {
   const [
-    path,
-    { applyConfigEnvVars, isConfigRuntimeEnvVarAllowed },
-    { loadGlobalRuntimeDotEnvFiles },
+    applyTrustedGatewayEnv,
+    { applyConfigEnvVars },
     { normalizeEnv },
-    { normalizeStateDirEnv, resolveStateDir },
-    { resolveConfigDir },
-  ] = await Promise.all([
-    import("node:path"),
-    import("../../config/env-vars.js"),
-    import("../../infra/dotenv-global.js"),
-    import("../../infra/env.js"),
-    import("../../config/paths.js"),
-    import("../../utils.js"),
-  ]);
+    { normalizeStateDirEnv },
+    { collectEnvSecretRefIds },
+    { clearMissingManagedServiceEnvKeys, readManagedSystemdServiceEnvKeysFromEnvironment },
+  ] = await measureGatewayBootstrapStep("cli.environment.imports", () =>
+    Promise.all([
+      createTrustedGatewayEnvLoader(),
+      import("../../config/config-env-vars.js"),
+      import("../../infra/env.js"),
+      import("../../config/paths.js"),
+      import("../../config/resolution-facts.js"),
+      import("../../daemon/service-managed-env.js"),
+    ]),
+  );
   const invocationDestructiveOverride = resolveInvocationDestructiveOverride();
   if (params.environmentSelection) {
     restoreAppliedGatewayRunConfigEnvironment();
@@ -282,42 +290,26 @@ async function guardGatewayRunSelectedConfig(
       preservedKeys: GATEWAY_CONFIG_SELECTION_ENV_KEYS,
     });
   }
-  const applyTrustedGatewayEnv = () => {
-    normalizeStateDirEnv(process.env);
-    const loaded = loadGlobalRuntimeDotEnvFiles({
-      ...(gatewayRunTargetSelectedByConfig ? { entryFilter: isConfigRuntimeEnvVarAllowed } : {}),
-      quiet: true,
-      ...resolveGatewayRunDotEnvPaths({
-        env: process.env,
-        join: path.join,
-        resolve: path.resolve,
-        resolveConfigDir,
-        resolveStateDir,
-      }),
-    });
-    normalizeStateDirEnv(process.env);
-    normalizeEnv();
-    applyInvocationDestructiveOverride(invocationDestructiveOverride);
-    return loaded;
-  };
   const applySelectedConfigEnv = (snapshot: ConfigFileSnapshot) => {
     restoreAppliedGatewayRunConfigEnvironment(params.opts.reset !== true);
     if (snapshot.valid && params.opts.reset !== true) {
-      const envBeforeApply = { ...process.env };
+      const envBeforeApply = { ...fsSafeEnvInput(process.env) };
       applyConfigEnvVars(snapshot.sourceConfig, process.env);
       normalizeStateDirEnv(process.env);
       normalizeEnv();
       appliedGatewayRunConfigEnvironment = {
         before: envBeforeApply,
-        after: { ...process.env },
+        after: { ...fsSafeEnvInput(process.env) },
       };
     }
     applyInvocationDestructiveOverride(invocationDestructiveOverride);
   };
   for (;;) {
-    const envBeforeTrustedApply = { ...process.env };
+    const envBeforeTrustedApply = { ...fsSafeEnvInput(process.env) };
     const trustedSelectionSignature = resolveGatewayConfigSelectionSignature(process.env);
-    const trustedEnvLoad = applyTrustedGatewayEnv();
+    const dotenvStartedAt = performance.now();
+    const trustedEnvLoad = applyTrustedGatewayEnv(invocationDestructiveOverride);
+    recordGatewayBootstrapStep("cli.environment.dotenv", dotenvStartedAt, performance.now());
     if (resolveGatewayConfigSelectionSignature(process.env) !== trustedSelectionSignature) {
       const stateEnvSelectedTarget = trustedEnvLoad.stateEnvAppliedKeys.some((key) =>
         GATEWAY_CONFIG_SELECTION_ENV_KEYS.has(key.toUpperCase()),
@@ -330,7 +322,7 @@ async function guardGatewayRunSelectedConfig(
         );
         restoreGatewayEnvChanges({
           before: envBeforeTrustedApply,
-          after: { ...process.env },
+          after: { ...fsSafeEnvInput(process.env) },
           preservedKeys: new Set(
             [...GATEWAY_CONFIG_SELECTION_ENV_KEYS].filter((key) => !fallbackSelectorKeys.has(key)),
           ),
@@ -346,17 +338,21 @@ async function guardGatewayRunSelectedConfig(
     }
     const snapshot = await readGuardedGatewayRunConfig(params);
     if (!snapshot) {
-      return false;
+      return null;
     }
     if (!snapshot.valid) {
-      // Invalid config source is untrusted. In particular, applying its env block could let an
-      // off-root $include self-authorize OPENCLAW_INCLUDE_ROOTS on the next read. Only explicit dev
-      // reset may proceed as the recovery path; ordinary startup skips mutation-capable bootstrap.
-      if (params.opts.reset) {
-        lastGuardedGatewayRunSnapshot = snapshot;
-      }
-      return params.opts.reset === true;
+      // Invalid authored config cannot choose runtime environment. The config guard
+      // owns refusal and recovery; dev reset must not apply the config it will delete.
+      return snapshot;
     }
+    // The service marker also owns config SecretRefs. Only dotenv-absent keys with no current
+    // config reference are stale; clearing the broad marker blindly would drop file-backed refs.
+    clearMissingManagedServiceEnvKeys({
+      environment: process.env,
+      managedKeys: readManagedSystemdServiceEnvKeysFromEnvironment(process.env),
+      presentKeys: trustedEnvLoad.dotenvPresentKeys,
+      preserveKeys: collectEnvSecretRefIds(snapshot.sourceConfig),
+    });
     const selectionSignature = resolveGatewayConfigSelectionSignature(process.env);
     applySelectedConfigEnv(snapshot);
     // Only selection inputs survive a selection hop. Reload credentials once the final config and
@@ -371,48 +367,18 @@ async function guardGatewayRunSelectedConfig(
       });
       continue;
     }
-    if (!params.recoverSuspicious) {
-      lastGuardedGatewayRunSnapshot = snapshot;
-      return true;
-    }
-    // Recovery writes audit/config state, so run it only after config and state selection is stable.
-    const recoveredSnapshot = await recoverGuardedGatewayRunConfig(params);
-    if (!recoveredSnapshot) {
-      return false;
-    }
-    if (recoveredSnapshot.path !== snapshot.path || recoveredSnapshot.hash !== snapshot.hash) {
-      // Recovery replaced the selected config. Discard every env mutation from the old selection
-      // chain before converging again so rejected credentials cannot survive into the backup.
-      restoreSupersededGatewaySelectionEnv({
-        beforeCurrentPass: envBeforeTrustedApply,
-        environmentSelection: params.environmentSelection,
-      });
-      continue;
-    }
-    const envBeforeRecoveredApply = { ...process.env };
-    const recoveredSelectionSignature = resolveGatewayConfigSelectionSignature(process.env);
-    applySelectedConfigEnv(recoveredSnapshot);
-    if (resolveGatewayConfigSelectionSignature(process.env) === recoveredSelectionSignature) {
-      lastGuardedGatewayRunSnapshot = recoveredSnapshot;
-      return true;
-    }
-    restoreSupersededGatewaySelectionEnv({
-      beforeCurrentPass: envBeforeRecoveredApply,
-      environmentSelection: params.environmentSelection,
-    });
-    gatewayRunTargetSelectedByConfig = true;
+    // Readiness owns current-config recovery; selection cannot write health or restore backups.
+    return snapshot;
   }
 }
 
-async function guardGatewayRunReset(params: GatewayRunGuardParams): Promise<boolean> {
+async function guardGatewayRunReset(
+  params: GatewayRunGuardParams,
+): Promise<ConfigFileSnapshot | null> {
   gatewayRunTargetSelectedByConfig = false;
-  const envBeforeGuard = { ...process.env };
+  const envBeforeGuard = { ...fsSafeEnvInput(process.env) };
   try {
-    return await guardGatewayRunSelectedConfig({
-      ...params,
-      recoverSuspicious: true,
-      restoreSuspicious: false,
-    });
+    return await guardGatewayRunSelectedConfig(params);
   } finally {
     // Config being deleted cannot authorize or retarget its own reset. Restore its env layer first,
     // then retain only invocation/trusted selectors through deletion and recreation.
@@ -421,7 +387,7 @@ async function guardGatewayRunReset(params: GatewayRunGuardParams): Promise<bool
     // config being deleted must not survive into the replacement config or gateway runtime.
     restoreGatewayEnvChanges({
       before: envBeforeGuard,
-      after: { ...process.env },
+      after: { ...fsSafeEnvInput(process.env) },
       preservedKeys: GATEWAY_RESET_SELECTION_ENV_KEYS,
     });
   }
@@ -432,7 +398,7 @@ export async function recheckGatewayRunReset(params: GatewayRunGuardParams): Pro
   preparedGatewayRunReset = undefined;
   const rejectDrift = async () => {
     if (expected) {
-      restoreGatewayConfigSelectionEnvironment(expected.selectionEnvironment);
+      applyProcessEnvKeys(GATEWAY_CONFIG_SELECTION_ENV_KEYS, expected.selectionEnvironment);
       await pinGatewayRunRuntimePaths();
     }
     params.runtime.error(
@@ -447,14 +413,13 @@ export async function recheckGatewayRunReset(params: GatewayRunGuardParams): Pro
   ) {
     return await rejectDrift();
   }
-  if (!(await guardGatewayRunReset(params))) {
+  const current = await guardGatewayRunReset(params);
+  if (!current) {
     return false;
   }
-  const current = lastGuardedGatewayRunSnapshot;
   if (
     resolveGatewayConfigSelectionSignature(process.env) !== expected.selectionSignature ||
-    !current ||
-    !(await isSameGatewayRunConfigSnapshot(expected.snapshot, current))
+    describeGatewayRunConfigChange(expected.snapshot, current)
   ) {
     return await rejectDrift();
   }
@@ -465,9 +430,13 @@ export async function applyFinalGatewayRunConfigEnv(params: {
   lowerPrecedenceEnv?: Readonly<Record<string, string>>;
   runtime: RuntimeEnv;
   snapshot: ConfigFileSnapshot;
+  acceptRecoveryCleanup?: (
+    cleanup: import("../../state/state-upgrade-restore.js").StateUpgradeRecoveryCleanup,
+  ) => void;
 }): Promise<boolean> {
-  const preparedSnapshot = preparedGatewayRunBootstrapSnapshot;
-  preparedGatewayRunBootstrapSnapshot = undefined;
+  const prepared = preparedGatewayRunBootstrap;
+  const preparedSnapshot = prepared?.snapshot;
+  preparedGatewayRunBootstrap = undefined;
   if (!params.snapshot.valid) {
     restoreAppliedGatewayRunConfigEnvironment(false);
     if (preparedSnapshot) {
@@ -481,15 +450,20 @@ export async function applyFinalGatewayRunConfigEnv(params: {
     return true;
   }
   const invocationDestructiveOverride = resolveInvocationDestructiveOverride();
-  const envBeforeApply = { ...process.env };
+  const envBeforeApply = { ...fsSafeEnvInput(process.env) };
   const selectionSignature = resolveGatewayConfigSelectionSignature(process.env);
   const [
-    { applyConfigEnvVars, collectConfigRuntimeEnvVars },
+    {
+      applyConfigEnvVars,
+      collectConfigRuntimeEnvOwnership,
+      collectConfigRuntimeEnvVars,
+      initializePublishedConfigRuntimeEnv,
+    },
     { normalizeEnv },
     { normalizeStateDirEnv },
     { clearShellEnvAppliedKeys },
   ] = await Promise.all([
-    import("../../config/env-vars.js"),
+    import("../../config/config-env-vars.js"),
     import("../../infra/env.js"),
     import("../../config/paths.js"),
     import("../../infra/shell-env.js"),
@@ -508,22 +482,38 @@ export async function applyFinalGatewayRunConfigEnv(params: {
     return false;
   }
   restoreAppliedGatewayRunConfigEnvironment();
+  const envBeforeConfigApply = { ...fsSafeEnvInput(process.env) };
+  const replacedLowerPrecedenceKeys: string[] = [];
   applyConfigEnvVars(params.snapshot.sourceConfig, process.env, {
     lowerPrecedenceEnv: params.lowerPrecedenceEnv,
-    onLowerPrecedenceKeysReplaced: clearShellEnvAppliedKeys,
+    onLowerPrecedenceKeysReplaced: (keys) => {
+      replacedLowerPrecedenceKeys.push(...keys);
+      clearShellEnvAppliedKeys(keys);
+    },
   });
   normalizeStateDirEnv(process.env);
   normalizeEnv();
   applyInvocationDestructiveOverride(invocationDestructiveOverride);
   appliedGatewayRunConfigEnvironment = {
     before: envBeforeApply,
-    after: { ...process.env },
+    after: { ...fsSafeEnvInput(process.env) },
   };
   if (resolveGatewayConfigSelectionSignature(process.env) === selectionSignature) {
+    initializePublishedConfigRuntimeEnv(params.snapshot.sourceConfig, {
+      ownedEnv: collectConfigRuntimeEnvOwnership(
+        params.snapshot.sourceConfig,
+        envBeforeConfigApply,
+        process.env,
+        { replacedLowerPrecedenceKeys },
+      ),
+    });
+    if (prepared?.pruneRecoveryImages) {
+      params.acceptRecoveryCleanup?.(prepared.pruneRecoveryImages);
+    }
     return true;
   }
   appliedGatewayRunConfigEnvironment = undefined;
-  restoreGatewayEnvChanges({ before: envBeforeApply, after: { ...process.env } });
+  restoreGatewayEnvChanges({ before: envBeforeApply, after: { ...fsSafeEnvInput(process.env) } });
   params.runtime.error(
     "Refusing to start the gateway because the final config read changed config or state selection. Retry startup so the selected target can be validated.",
   );
@@ -533,48 +523,61 @@ export async function applyFinalGatewayRunConfigEnv(params: {
 
 export function clearGatewayRunConfigEnvironment(): void {
   restoreAppliedGatewayRunConfigEnvironment();
+  resetPublishedConfigRuntimeEnv();
 }
 
-export async function reloadTrustedGatewayRunEnvironment(params: {
-  runtime: RuntimeEnv;
-}): Promise<boolean> {
+async function createTrustedGatewayEnvLoader() {
   const [
     path,
     { isConfigRuntimeEnvVarAllowed },
     { loadGlobalRuntimeDotEnvFiles },
     { normalizeEnv },
-    { normalizeStateDirEnv, resolveStateDir },
+    { normalizeStateDirEnv },
     { resolveConfigDir },
+    { readManagedSystemdServiceEnvKeysFromEnvironment },
   ] = await Promise.all([
     import("node:path"),
-    import("../../config/env-vars.js"),
+    import("../../config/config-env-vars.js"),
     import("../../infra/dotenv-global.js"),
     import("../../infra/env.js"),
     import("../../config/paths.js"),
     import("../../utils.js"),
+    import("../../daemon/service-managed-env.js"),
   ]);
-  const envBeforeReload = { ...process.env };
+  return (invocationDestructiveOverride: string | undefined) => {
+    normalizeStateDirEnv(process.env);
+    const stateEnvPath = path.join(resolveStateDir(process.env), ".env");
+    const configEnvPath = path.join(resolveConfigDir(process.env), ".env");
+    const loaded = loadGlobalRuntimeDotEnvFiles({
+      ...(gatewayRunTargetSelectedByConfig ? { entryFilter: isConfigRuntimeEnvVarAllowed } : {}),
+      overrideKeys: readManagedSystemdServiceEnvKeysFromEnvironment(process.env),
+      stateEnvPath,
+      ...(path.resolve(stateEnvPath) === path.resolve(configEnvPath)
+        ? {}
+        : { additionalEnvPaths: [configEnvPath] }),
+    });
+    normalizeStateDirEnv(process.env);
+    normalizeEnv();
+    applyInvocationDestructiveOverride(invocationDestructiveOverride);
+    return loaded;
+  };
+}
+
+export async function reloadTrustedGatewayRunEnvironment(params: {
+  runtime: RuntimeEnv;
+}): Promise<boolean> {
+  const applyTrustedGatewayEnv = await createTrustedGatewayEnvLoader();
+  const envBeforeReload = { ...fsSafeEnvInput(process.env) };
   const selectionSignature = resolveGatewayConfigSelectionSignature(process.env);
   const invocationDestructiveOverride = resolveInvocationDestructiveOverride();
-  normalizeStateDirEnv(process.env);
-  loadGlobalRuntimeDotEnvFiles({
-    ...(gatewayRunTargetSelectedByConfig ? { entryFilter: isConfigRuntimeEnvVarAllowed } : {}),
-    quiet: true,
-    ...resolveGatewayRunDotEnvPaths({
-      env: process.env,
-      join: path.join,
-      resolve: path.resolve,
-      resolveConfigDir,
-      resolveStateDir,
-    }),
-  });
-  normalizeStateDirEnv(process.env);
-  normalizeEnv();
-  applyInvocationDestructiveOverride(invocationDestructiveOverride);
+  applyTrustedGatewayEnv(invocationDestructiveOverride);
   if (resolveGatewayConfigSelectionSignature(process.env) !== selectionSignature) {
     // Runtime modules already derived process-stable paths before startup mutations. A replacement
     // dotenv cannot select another target without splitting the running gateway across state dirs.
-    restoreGatewayEnvChanges({ before: envBeforeReload, after: { ...process.env } });
+    restoreGatewayEnvChanges({
+      before: envBeforeReload,
+      after: { ...fsSafeEnvInput(process.env) },
+    });
     applyInvocationDestructiveOverride(invocationDestructiveOverride);
     await pinGatewayRunRuntimePaths();
     params.runtime.error(
@@ -589,102 +592,166 @@ export async function reloadTrustedGatewayRunEnvironment(params: {
 
 export async function selectGatewayRunEnvironment(params: GatewayRunGuardParams): Promise<boolean> {
   gatewayRunTargetSelectedByConfig = false;
-  preparedGatewayRunBootstrapSnapshot = undefined;
+  preparedGatewayRunBootstrap = undefined;
   preparedGatewayRunReset = undefined;
   restoreAppliedGatewayRunConfigEnvironment(params.opts.reset !== true);
-  const envBeforeGuard = { ...process.env };
+  const envBeforeGuard = { ...fsSafeEnvInput(process.env) };
   selectedGatewayRunEnvironment = undefined;
-  let guarded: boolean;
+  let selected: ConfigFileSnapshot | null;
   try {
-    guarded = await guardGatewayRunSelectedConfig({
-      ...params,
-      recoverSuspicious: false,
-      restoreSuspicious: false,
-    });
+    selected = await measureGatewayBootstrapStep("cli.environment.config-guard", () =>
+      guardGatewayRunSelectedConfig(params),
+    );
   } finally {
     if (params.opts.reset) {
       restoreAppliedGatewayRunConfigEnvironment(false);
       restoreGatewayEnvChanges({
         before: envBeforeGuard,
-        after: { ...process.env },
+        after: { ...fsSafeEnvInput(process.env) },
         preservedKeys: GATEWAY_RESET_SELECTION_ENV_KEYS,
       });
     }
   }
   selectedGatewayRunEnvironment = {
     before: envBeforeGuard,
-    after: { ...process.env },
+    after: { ...fsSafeEnvInput(process.env) },
   };
-  await pinGatewayRunRuntimePaths();
-  return guarded;
+  await measureGatewayBootstrapStep("cli.environment.pin-runtime-paths", pinGatewayRunRuntimePaths);
+  return selected !== null;
 }
 
 export async function prepareGatewayRunBootstrap(params: GatewayRunGuardParams): Promise<boolean> {
+  // Startup preflight refuses missing config; report bad flags first, as run.ts would.
+  const flagError = findGatewayRunFlagError(params.opts);
+  if (flagError) {
+    refuseGatewayRunOption(params.runtime, flagError);
+    return false;
+  }
   preparedGatewayRunReset = undefined;
-  // Stop the early proxy before recovery can select another config/state target. Its lifecycle
+  // Stop the early proxy before selection can choose another config/state target. Its lifecycle
   // restores the underlying env snapshot so the selected target's trusted dotenv can replace it.
   await getGatewayRunRuntimeHooks().releaseManagedProxy?.();
+  if (!params.opts.reset) {
+    // Settle only historical durable intent before the first state reader.
+    // New in-place maintenance follows admitted config and source guards.
+    await replayInterruptedStateUpgrade(
+      process.env,
+      resolveStateDir(process.env),
+      createSubsystemLogger("state/upgrade"),
+    );
+  }
   const environmentSelection = selectedGatewayRunEnvironment;
   selectedGatewayRunEnvironment = undefined;
   if (!environmentSelection) {
     gatewayRunTargetSelectedByConfig = false;
   }
-  const guarded = params.opts.reset
+  const snapshot = params.opts.reset
     ? await guardGatewayRunReset(params)
     : await guardGatewayRunSelectedConfig({
         ...params,
         environmentSelection,
-        recoverSuspicious: true,
-        restoreSuspicious: true,
       });
   await pinGatewayRunRuntimePaths();
   // Dev reset deletes the state directory before recreating config. Migrating first would
   // archive legacy state and then delete its imported SQLite rows.
-  const shouldBootstrap = guarded && !params.opts.reset;
-  preparedGatewayRunBootstrapSnapshot = shouldBootstrap ? lastGuardedGatewayRunSnapshot : undefined;
-  if (guarded && params.opts.reset && lastGuardedGatewayRunSnapshot) {
+  preparedGatewayRunBootstrap =
+    snapshot && !params.opts.reset
+      ? {
+          snapshot,
+          allowUnconfigured: params.opts.allowUnconfigured === true,
+          dev:
+            Boolean(params.opts.dev) ||
+            normalizeOptionalLowercaseString(process.env.OPENCLAW_PROFILE) === "dev",
+        }
+      : undefined;
+  if (snapshot && params.opts.reset) {
     preparedGatewayRunReset = {
       selectionEnvironment: snapshotGatewayConfigSelectionEnvironment(process.env),
       selectionSignature: resolveGatewayConfigSelectionSignature(process.env),
-      snapshot: lastGuardedGatewayRunSnapshot,
+      snapshot,
     };
   }
-  return shouldBootstrap;
+  return preparedGatewayRunBootstrap !== undefined;
+}
+
+/** Startup's validated post-migration read is the guard's new authored revision. */
+export function publishGatewayRunConfigMigration(snapshot: ConfigFileSnapshot): void {
+  if (preparedGatewayRunBootstrap) {
+    preparedGatewayRunBootstrap.snapshot = snapshot;
+  }
+}
+
+export function deferGatewayRunRecoveryCleanup(
+  cleanup: import("../../state/state-upgrade-restore.js").StateUpgradeRecoveryCleanup,
+): boolean {
+  if (!preparedGatewayRunBootstrap) {
+    return false;
+  }
+  preparedGatewayRunBootstrap.pruneRecoveryImages = cleanup;
+  return true;
 }
 
 export async function recheckGatewayRunBootstrap(
-  params: GatewayRunGuardParams & { snapshot?: ConfigFileSnapshot },
+  params: GatewayRunGuardParams & {
+    snapshot?: ConfigFileSnapshot;
+  },
 ): Promise<boolean> {
-  const expected = preparedGatewayRunBootstrapSnapshot;
-  if (!expected) {
+  // This callback can run while startup preflight owns the shared preparation lease.
+  // Throw a typed exit so its finally releases the lease before the CLI exits.
+  const deferredExitRuntime: RuntimeEnv = {
+    ...params.runtime,
+    exit: (code) => {
+      throw new ExitError(code);
+    },
+  };
+  const prepared = preparedGatewayRunBootstrap;
+  if (!prepared) {
     params.runtime.error(
-      "Refusing to run automatic gateway startup migrations without a prepared config snapshot. Retry startup.",
+      "Refusing to run gateway state preparation without a prepared config snapshot. Retry startup.",
     );
-    params.runtime.exit(1);
-    return false;
+    throw new ExitError(1);
   }
   const current = params.snapshot
-    ? enforceGatewayRunFutureConfigGuard({
+    ? (await enforceGatewayRunFutureConfigGuard({
         opts: params.opts,
-        runtime: params.runtime,
+        runtime: deferredExitRuntime,
         snapshot: params.snapshot,
-      })
+      }))
       ? params.snapshot
       : null
-    : await readGuardedGatewayRunConfig(params);
+    : await readGuardedGatewayRunConfig({ ...params, runtime: deferredExitRuntime });
   if (!current) {
     return false;
   }
-  if (
-    await isSameGatewayRunConfigSnapshot(expected, current, {
-      allowPathChange: params.snapshot !== undefined,
-    })
-  ) {
+  // Selection already admitted any current-config backup. Later authored drift
+  // must be validated by a new startup attempt.
+  // A projection changes the normalized view, not its authored, env-resolved inputs.
+  // Even a core-valid selection can need plugin repair; compare its pre-migration inputs.
+  const change = current.valid
+    ? describeConfigSnapshotInputChange(
+        {
+          ...prepared.snapshot,
+          sourceConfig:
+            prepared.snapshot.sourceConfigBeforeMigrations ?? prepared.snapshot.sourceConfig,
+        },
+        {
+          ...current,
+          sourceConfig: current.sourceConfigBeforeMigrations ?? current.sourceConfig,
+        },
+        { allowPathChange: params.snapshot !== undefined },
+      )
+    : describeGatewayRunConfigChange(prepared.snapshot, current, {
+        allowPathChange: params.snapshot !== undefined,
+        // Startup preflight passes its plugin-validated read; rereads here stay core-only.
+        currentValidatesPlugins: params.snapshot !== undefined,
+      });
+  if (!change) {
+    // A projected repair retains the admitted authored revision until its owner writes it.
+    prepared.snapshot = current;
     return true;
   }
   params.runtime.error(
-    "Refusing to run automatic gateway startup migrations because the selected config changed during startup. Retry startup so the new config can be validated.",
+    `Refusing to run gateway state preparation because the selected config changed during startup (${change}). Retry startup so the new config can be validated.`,
   );
-  params.runtime.exit(1);
-  return false;
+  throw new ExitError(1);
 }

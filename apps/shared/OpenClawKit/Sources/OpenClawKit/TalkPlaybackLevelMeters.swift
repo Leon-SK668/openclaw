@@ -13,6 +13,24 @@ public enum TalkAudioLevel {
         max(0, min(1, (decibels + 50) / 50))
     }
 
+    /// Average RMS across all channels of a float PCM buffer; 0 for degenerate
+    /// buffers (Core Audio taps never deliver them in practice). Callable from
+    /// realtime audio tap threads.
+    public static func rms(buffer: AVAudioPCMBuffer) -> Double {
+        guard let channelData = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
+        let frameCount = Int(buffer.frameLength)
+        let channelCount = max(1, Int(buffer.format.channelCount))
+        var sum: Double = 0
+        for channel in 0..<channelCount {
+            let samples = channelData[channel]
+            for index in 0..<frameCount {
+                let sample = Double(samples[index])
+                sum += sample * sample
+            }
+        }
+        return (sum / Double(frameCount * channelCount)).squareRoot()
+    }
+
     /// RMS of little-endian PCM16 mono bytes; 0 for empty or odd-length data.
     public static func pcm16RMS(_ data: Data) -> Double {
         let sampleCount = data.count / 2
@@ -29,6 +47,49 @@ public enum TalkAudioLevel {
     }
 }
 
+/// PCM scheduling shared by the main-actor and lock-owned meters; callers own their clocks.
+struct PCMPlaybackTimeline {
+    private struct Segment {
+        let start: TimeInterval
+        let end: TimeInterval
+        let level: Double
+    }
+
+    private var segments: [Segment] = []
+    private var scheduleEnd: TimeInterval = 0
+    var bytesPerSecond: Double = 0
+
+    mutating func append(_ chunk: Data, elapsed: TimeInterval) {
+        // Queue bursts behind scheduled audio, but resume stalled streams at the current time.
+        var start = max(elapsed, self.scheduleEnd)
+        let windowBytes = max(2, Int(self.bytesPerSecond * 0.05) & ~1)
+        var offset = chunk.startIndex
+        while offset < chunk.endIndex {
+            let end = min(offset + windowBytes, chunk.endIndex)
+            let window = Data(chunk[offset..<end])
+            let duration = Double(window.count) / self.bytesPerSecond
+            self.segments.append(Segment(
+                start: start,
+                end: start + duration,
+                level: TalkAudioLevel.normalized(rms: TalkAudioLevel.pcm16RMS(window))))
+            start += duration
+            offset = end
+        }
+        self.scheduleEnd = start
+    }
+
+    mutating func level(elapsed: TimeInterval) -> Double? {
+        guard elapsed <= self.scheduleEnd + 0.5 else { return nil }
+        self.segments.removeAll { $0.end < elapsed }
+        return self.segments.first { elapsed >= $0.start && elapsed < $0.end }?.level ?? 0
+    }
+
+    mutating func clear(keepingCapacity: Bool = false) {
+        self.segments.removeAll(keepingCapacity: keepingCapacity)
+        self.scheduleEnd = 0
+    }
+}
+
 /// Builds a playback-time-aligned level envelope from PCM16 chunks that stream
 /// through the app faster than real time (gateway TTS, ElevenLabs PCM, realtime
 /// relay output). Chunks are RMS-metered on arrival but scheduled at their
@@ -36,17 +97,9 @@ public enum TalkAudioLevel {
 /// instead of network arrival bursts.
 @MainActor
 public final class PCMPlaybackEnvelope {
-    private struct Segment {
-        let start: TimeInterval
-        let end: TimeInterval
-        let level: Double
-    }
-
     private let onLevel: @MainActor (Double?) -> Void
-    private var segments: [Segment] = []
-    private var bytesPerSecond: Double = 0
+    private var timeline = PCMPlaybackTimeline()
     private var startedAt: ContinuousClock.Instant?
-    private var scheduleEnd: TimeInterval = 0
     private var publishTask: Task<Void, Never>?
 
     public init(onLevel: @escaping @MainActor (Double?) -> Void) {
@@ -56,46 +109,52 @@ public final class PCMPlaybackEnvelope {
     /// Starts a new envelope; the playback clock is anchored to the first chunk.
     public func begin(sampleRate: Double) {
         self.cancel()
-        self.bytesPerSecond = max(1, sampleRate * Double(MemoryLayout<Int16>.size))
+        self.timeline.bytesPerSecond = max(1, sampleRate * Double(MemoryLayout<Int16>.size))
     }
 
     public func append(_ chunk: Data) {
-        guard self.bytesPerSecond > 1, !chunk.isEmpty else { return }
+        guard self.timeline.bytesPerSecond > 1, !chunk.isEmpty else { return }
         let now = ContinuousClock.now
         if self.startedAt == nil {
             self.startedAt = now
             self.startPublishing()
         }
         guard let startedAt = self.startedAt else { return }
-        let elapsed = Self.seconds(startedAt.duration(to: now))
-        // Chunks queue behind whatever is already scheduled; a stalled stream
-        // resumes at "now" instead of leaving a phantom backlog gap.
-        var start = max(elapsed, self.scheduleEnd)
-        // Meter in ~50 ms windows: a whole clip can arrive as one chunk, and a
-        // single RMS for it would render a flat line instead of an envelope.
-        let windowBytes = max(2, Int(self.bytesPerSecond * 0.05) & ~1)
-        var offset = chunk.startIndex
-        while offset < chunk.endIndex {
-            let end = min(offset + windowBytes, chunk.endIndex)
-            let window = chunk[offset..<end]
-            let duration = Double(window.count) / self.bytesPerSecond
-            self.segments.append(Segment(
-                start: start,
-                end: start + duration,
-                level: TalkAudioLevel.normalized(rms: TalkAudioLevel.pcm16RMS(Data(window)))))
-            start += duration
-            offset = end
+        self.timeline.append(chunk, elapsed: Self.seconds(startedAt.duration(to: now)))
+    }
+
+    /// Passes PCM chunks through to a player while metering them into this
+    /// envelope, so the published level follows the audible speech. Callers
+    /// `cancel()` once playback returns.
+    public func metering(
+        _ stream: AsyncThrowingStream<Data, Error>,
+        sampleRate: Double) -> AsyncThrowingStream<Data, Error>
+    {
+        self.begin(sampleRate: sampleRate)
+        return AsyncThrowingStream { continuation in
+            let task = Task { @MainActor [weak self] in
+                do {
+                    for try await chunk in stream {
+                        self?.append(chunk)
+                        continuation.yield(chunk)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
         }
-        self.scheduleEnd = start
     }
 
     /// Stops immediately (interruption/teardown) and clears the published level.
     public func cancel() {
         self.publishTask?.cancel()
         self.publishTask = nil
-        self.segments = []
+        self.timeline.clear()
         self.startedAt = nil
-        self.scheduleEnd = 0
         self.onLevel(nil)
     }
 
@@ -118,11 +177,7 @@ public final class PCMPlaybackEnvelope {
     private func publish() -> Bool {
         guard let startedAt = self.startedAt else { return false }
         let elapsed = Self.seconds(startedAt.duration(to: .now))
-        if elapsed > self.scheduleEnd + 0.5 {
-            return false
-        }
-        self.segments.removeAll { $0.end < elapsed }
-        let level = self.segments.first { elapsed >= $0.start && elapsed < $0.end }?.level ?? 0
+        guard let level = self.timeline.level(elapsed: elapsed) else { return false }
         self.onLevel(level)
         return true
     }
@@ -137,16 +192,16 @@ public final class PCMPlaybackEnvelope {
 /// via its built-in metering at ~30 Hz. Detach clears the level to nil so the
 /// consumer can distinguish "silent" from "not playing".
 @MainActor
-public final class AudioPlayerLevelMeter {
+final class AudioPlayerLevelMeter {
     private let onLevel: @MainActor (Double?) -> Void
     private var pollTask: Task<Void, Never>?
     private weak var player: AVAudioPlayer?
 
-    public init(onLevel: @escaping @MainActor (Double?) -> Void) {
+    init(onLevel: @escaping @MainActor (Double?) -> Void) {
         self.onLevel = onLevel
     }
 
-    public func attach(_ player: AVAudioPlayer) {
+    func attach(_ player: AVAudioPlayer) {
         self.detach()
         player.isMeteringEnabled = true
         self.player = player
@@ -160,7 +215,7 @@ public final class AudioPlayerLevelMeter {
         }
     }
 
-    public func detach() {
+    func detach() {
         self.pollTask?.cancel()
         self.pollTask = nil
         self.player = nil

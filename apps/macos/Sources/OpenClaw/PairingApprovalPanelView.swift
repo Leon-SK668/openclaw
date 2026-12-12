@@ -1,272 +1,272 @@
 import AppKit
 import SwiftUI
 
-/// Floating approval UI listing every pending pairing request as a card.
-/// Liquid Glass surface on macOS 26+, material fallback on macOS 15.
 struct PairingApprovalPanelView: View {
     let center: PairingApprovalCenter
 
-    /// Transparent margin around the glass so the drawn shadow has room;
-    /// the NSPanel shadow is disabled (it would trace a square window edge).
-    static let shadowMargin: CGFloat = 32
-
     var body: some View {
-        self.surface
-            .frame(width: PairingApprovalPanelController.panelWidth)
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.28), radius: 22, x: 0, y: 10)
-            .padding(Self.shadowMargin)
-    }
-
-    @ViewBuilder
-    private var surface: some View {
-        if #available(macOS 26.0, *) {
-            self.content
-                .glassEffect(.regular, in: .rect(cornerRadius: 24))
-        } else {
-            self.content
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
-        }
-    }
-
-    private var content: some View {
         let cards = self.center.cards
-        return VStack(alignment: .leading, spacing: 12) {
-            self.header(cards: cards)
-            // Every request renders and stays actionable; the scroll plus the
-            // controller's screen-height clamp bound hostile queue sizes.
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 12) {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 64, height: 64)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("OpenClaw")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(verbatim: PairingCardPresentation.headerTitle(for: cards))
+                        .font(.system(size: 23, weight: .semibold))
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
+
+            // Keep the entire requested grant surface visible; long queues scroll.
+            ScrollView {
+                VStack(spacing: 16) {
                     ForEach(cards) { card in
                         PairingRequestCardView(
                             card: card,
-                            isBusy: self.center.decisionsInFlight.contains(card.requestId),
                             isOnlyRequest: cards.count == 1,
-                            onDecision: { self.center.decide(card, $0) })
+                            onDecision: { self.center.decide(card, $0) },
+                            onSnooze: { self.center.snooze() })
                     }
                 }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
             }
             .scrollBounceBehavior(.basedOnSize)
-            HStack {
-                Spacer()
-                Button("Not Now") { self.center.snooze() }
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(18)
-    }
 
-    private func header(cards: [PairingApprovalCenter.Card]) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark.shield")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.tint)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(cards.count == 1 ? "Pairing Request" : "Pairing Requests")
-                    .font(.title3.weight(.semibold))
-                Text(PairingCardPresentation.headerSummary(for: cards))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if cards.count > 1 {
+                Divider()
+                HStack(spacing: 10) {
+                    Button("Not Now") { self.center.snooze() }
+                        .keyboardShortcut(.cancelAction)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    // Bulk actions resolve the rendered snapshot, never newly arrived requests.
+                    // They deliberately have no keyboard shortcut.
+                    Button("Reject All") { self.center.decideAll(cards, .reject) }
+                    Button("Approve All") { self.center.decideAll(cards, .approve) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .controlSize(.large)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 16)
             }
-            Spacer()
         }
+        .frame(width: PairingApprovalPanelController.panelWidth)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
 struct PairingRequestCardView: View {
     let card: PairingApprovalCenter.Card
-    let isBusy: Bool
     let isOnlyRequest: Bool
     let onDecision: (PairingApprovalCenter.Decision) -> Void
+    let onSnooze: () -> Void
 
-    @State private var isHoveringDetail = false
+    @State private var showingDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
-                self.icon
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(PairingCardPresentation.title(for: self.card))
-                        .font(.headline)
-                        .lineLimit(1)
+                Image(systemName: PairingCardPresentation.deviceSymbol(for: self.card))
+                    .font(.system(size: 24))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 40)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    let title = PairingCardPresentation.title(for: self.card)
+                    Text(verbatim: title)
+                        .font(.system(size: 17, weight: .semibold))
+                        .lineLimit(2)
+                        .help(Text(verbatim: title))
                     if let subtitle = PairingCardPresentation.subtitle(for: self.card) {
-                        Text(subtitle)
-                            .font(.subheadline)
+                        Text(verbatim: subtitle)
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .textSelection(.enabled)
                     }
                 }
                 Spacer(minLength: 0)
+                Button("Details") { self.showingDetails.toggle() }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12))
+                    .popover(isPresented: self.$showingDetails, arrowEdge: .bottom) { self.details }
             }
 
-            self.trustRow
+            if let warning = PairingCardPresentation.trustWarning(for: self.card) {
+                Label(warning, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             self.accessRows
-            self.detailRow
+            Divider()
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
+                if self.isOnlyRequest {
+                    Button("Not Now", action: self.onSnooze)
+                        .keyboardShortcut(.cancelAction)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
-                self.rejectButton
-                self.approveButton
+                Button("Reject") { self.onDecision(.reject) }
+                Button {
+                    self.onDecision(.approve)
+                } label: {
+                    Text(self.card.kind == .node ? "Approve Node" : "Approve Device")
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(self.isOnlyRequest ? KeyboardShortcut(.return, modifiers: .command) : nil)
+                .help(self.isOnlyRequest ? "⌘↩" : "")
             }
+            .controlSize(.large)
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 16).fill(.quinary))
-        .disabled(self.isBusy)
-        .opacity(self.isBusy ? 0.6 : 1)
+        .padding(16)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.1)))
     }
 
-    private var icon: some View {
-        Image(systemName: PairingCardPresentation.deviceSymbol(for: self.card))
-            .font(.system(size: 20, weight: .medium))
-            .frame(width: 42, height: 42)
-            .background(Circle().fill(.quaternary))
-    }
-
-    private var trustRow: some View {
-        let trust = PairingCardPresentation.trustLine(for: self.card)
-        return Label(trust.text, systemImage: trust.symbol)
-            .font(.caption)
-            .foregroundStyle(self.trustStyle(trust.tone))
-    }
-
-    private func trustStyle(_ tone: PairingCardPresentation.TrustTone) -> AnyShapeStyle {
-        switch tone {
-        case .caution: AnyShapeStyle(.orange)
-        case .neutral: AnyShapeStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder
     private var accessRows: some View {
-        // Every requested scope/capability renders: hiding one behind a cap
-        // could conceal what approval grants. The panel scrolls when long.
         let rows = PairingCardPresentation.accessRows(for: self.card)
-        if !rows.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(rows) { row in
-                    Label(row.text, systemImage: row.symbol)
-                        .font(.caption)
-                        .foregroundStyle(
-                            row.isElevated ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("REQUESTED ACCESS")
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(1.2)
+                .foregroundStyle(.secondary)
+            ForEach(rows.filter(\.isElevated)) { row in
+                self.accessLabel(row)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            LazyVGrid(
+                columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                alignment: .leading,
+                spacing: 6)
+            {
+                ForEach(rows.filter { !$0.isElevated && !$0.isList }) { row in
+                    self.accessLabel(row)
                 }
             }
-        }
-    }
-
-    private var detailRow: some View {
-        HStack(spacing: 4) {
-            Text(PairingCardPresentation.identityLine(for: self.card))
-                .font(.caption.monospaced())
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            // Hover-only copy affordance; stays out of the keyboard focus loop.
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(self.card.subjectId, forType: .string)
-            } label: {
-                Image(systemName: "doc.on.doc")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+            // Unknown commands and permissions are still grants; show the complete lists at full width.
+            ForEach(rows.filter(\.isList)) { row in
+                self.accessLabel(row)
             }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .help("Copy full ID")
-            .opacity(self.isHoveringDetail ? 1 : 0)
-            Spacer()
-            Text(PairingCardPresentation.metaLine(for: self.card))
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .help(PairingCardPresentation.versionTooltip(for: self.card))
-        }
-        .onHover { self.isHoveringDetail = $0 }
-    }
-
-    @ViewBuilder
-    private var approveButton: some View {
-        let button = Button {
-            self.onDecision(.approve)
-        } label: {
-            Text(self.card.kind == .node ? "Approve Node" : "Approve Device")
-                .padding(.horizontal, 6)
-        }
-        let shortcut: KeyboardShortcut? = self.isOnlyRequest ? .defaultAction : nil
-        if #available(macOS 26.0, *) {
-            button
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.capsule)
-                .keyboardShortcut(shortcut)
-        } else {
-            button
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .keyboardShortcut(shortcut)
+            if rows.isEmpty {
+                Text("No additional capabilities requested.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
-    @ViewBuilder
-    private var rejectButton: some View {
-        let button = Button(role: .destructive) {
-            self.onDecision(.reject)
-        } label: {
-            Text("Reject")
-                .padding(.horizontal, 6)
+    private func accessLabel(_ row: PairingCardPresentation.AccessRow) -> some View {
+        Label(PairingCardPresentation.display(row.text), systemImage: row.symbol)
+            .font(.system(size: 12))
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Request details").font(.headline)
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(
+                        PairingCardPresentation.display(self.card.subjectId),
+                        forType: .string)
+                } label: {
+                    Label("Copy ID", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.plain)
+            }
+            ScrollView {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                    self.detail("ID", value: self.card.subjectId)
+                    self.detail("Model", value: self.card.modelIdentifier)
+                    self.detail("App version", value: self.card.version)
+                    self.detail("Core version", value: self.card.coreVersion)
+                    GridRow(alignment: .top) {
+                        Text("Requested").foregroundStyle(.secondary)
+                        Text(self.card.requestedAt, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 220)
         }
-        if #available(macOS 26.0, *) {
-            button
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-        } else {
-            button
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
+        .font(.system(size: 12))
+        .padding(16)
+        .frame(width: 420)
+    }
+
+    @ViewBuilder
+    private func detail(_ title: LocalizedStringKey, value: String?) -> some View {
+        if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            GridRow(alignment: .top) {
+                Text(title).foregroundStyle(.secondary)
+                Text(verbatim: PairingCardPresentation.display(value))
+                    .fontDesign(.monospaced)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
 
-/// Pure display mapping for pairing cards; kept UI-framework-free so tests
-/// can assert copy and symbols without instantiating views.
 enum PairingCardPresentation {
     struct AccessRow: Identifiable, Equatable {
-        /// Derived from the raw grant, not display text: distinct grants can
-        /// render identically (e.g. caps `voice`/`audio`) and colliding ids
-        /// would let SwiftUI drop rows from the approval surface.
+        /// Single grants use their raw value; intentional grouped grants use a
+        /// dedicated group id so SwiftUI never drops a rendered access row.
         let id: String
         let symbol: String
         let text: String
         let isElevated: Bool
+
+        var isList: Bool {
+            self.id == "commands" || self.id == "permissions"
+        }
     }
 
-    enum TrustTone: Equatable {
-        case caution
-        case neutral
-    }
-
-    struct TrustLine: Equatable {
-        let symbol: String
-        let text: String
-        let tone: TrustTone
-    }
-
-    static func headerSummary(for cards: [PairingApprovalCenter.Card]) -> String {
+    static func headerTitle(for cards: [PairingApprovalCenter.Card]) -> String {
         guard cards.count == 1, let card = cards.first else {
-            return "\(cards.count) devices want to connect to OpenClaw."
+            return String(localized: "Review pairing requests")
         }
         return card.kind == .node
-            ? "A node wants to connect to OpenClaw."
-            : "A device wants to connect to OpenClaw."
+            ? String(localized: "Allow this node’s capabilities?")
+            : String(localized: "Allow this device?")
+    }
+
+    static func display(_ value: String) -> String {
+        ExecApprovalCommandDisplaySanitizer.sanitize(value)
     }
 
     static func title(for card: PairingApprovalCenter.Card) -> String {
         let name = card.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let name, !name.isEmpty, name != card.subjectId {
-            return name
+            return self.display(name)
         }
         switch card.kind {
-        case .node: return "Unnamed node"
-        case .device: return self.isMac(card.platform) ? "OpenClaw Mac app" : "New device"
+        case .node: return String(localized: "Unnamed node")
+        case .device: return self.isMac(card.platform)
+            ? String(localized: "OpenClaw Mac app") : String(localized: "New device")
         }
     }
 
@@ -275,46 +275,31 @@ enum PairingCardPresentation {
         if let platform = self.prettyPlatform(card.platform) {
             parts.append(platform)
         }
-        if let model = self.prettyModel(card.modelIdentifier, deviceFamily: card.deviceFamily),
-           parts.allSatisfy({ $0 != model })
-        {
-            parts.append(model)
-        }
         if card.kind == .device, let role = card.role?.trimmingCharacters(in: .whitespacesAndNewlines),
            !role.isEmpty
         {
-            parts.append(role == "operator" ? "Operator" : role)
+            parts.append(role == "operator" ? String(localized: "Operator") : role)
         }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        if let ip = self.prettyIP(card.remoteIp) {
+            parts.append(ip)
+        }
+        return parts.isEmpty ? nil : self.display(parts.joined(separator: " · "))
     }
 
-    static func trustLine(for card: PairingApprovalCenter.Card) -> TrustLine {
+    static func trustWarning(for card: PairingApprovalCenter.Card) -> String? {
+        // Node requests change capabilities on an authenticated paired device;
+        // only device pairing replaces the requested role's access token.
+        if card.kind == .node {
+            return card.previouslyPaired == true
+                ? String(localized: "This node is requesting updated capabilities.") : nil
+        }
         if card.isRepair {
-            return TrustLine(
-                symbol: "arrow.triangle.2.circlepath",
-                text: "Repair request — its access token will rotate",
-                tone: .caution)
+            return String(localized: "Approving this repair replaces the device’s access token.")
         }
-        switch card.previouslyPaired {
-        case true:
-            // The requester merely CLAIMS this id (it is not authenticated),
-            // so an already-paired id is a caution — approval replaces the
-            // existing peer's token — never a positive trust signal.
-            return TrustLine(
-                symbol: "exclamationmark.triangle",
-                text: "This ID is already paired — approving replaces its access token",
-                tone: .caution)
-        case false:
-            return TrustLine(
-                symbol: "sparkles",
-                text: "First connection from this \(card.kind == .node ? "node" : "device")",
-                tone: .neutral)
-        case nil:
-            return TrustLine(
-                symbol: "clock",
-                text: "Checking pairing history…",
-                tone: .neutral)
+        if card.previouslyPaired == true {
+            return String(localized: "This device ID is already paired. Approving replaces its access token.")
         }
+        return nil
     }
 
     static func accessRows(for card: PairingApprovalCenter.Card) -> [AccessRow] {
@@ -337,15 +322,20 @@ enum PairingCardPresentation {
             let isSystemRun = { (command: String) in
                 command == "system.run" || command == "system.which" || command.hasPrefix("system.run.")
             }
-            if card.commands.contains(where: isSystemRun) {
+            let canRunCommands = card.commands.contains(where: isSystemRun)
+            // Approval privilege belongs to Gateway. Its request-level fact
+            // covers command families this client may not recognize yet.
+            if canRunCommands || card.requiredApproveScopes?.contains("operator.admin") == true {
                 rows.append(AccessRow(
-                    id: "system-run",
+                    id: "node-approval",
                     symbol: "exclamationmark.shield",
-                    text: "Can run system commands",
+                    text: canRunCommands
+                        ? String(localized: "Can run system commands")
+                        : String(localized: "Requires administrator approval"),
                     isElevated: true))
             }
             rows.append(contentsOf: self.friendlyCapNames(card.caps).map {
-                AccessRow(id: "cap:\($0.raw)", symbol: $0.symbol, text: $0.text, isElevated: false)
+                AccessRow(id: $0.id, symbol: $0.symbol, text: $0.text, isElevated: false)
             })
             // Approval persists the whole declared command surface; list the
             // remaining commands so none of it is granted invisibly.
@@ -360,101 +350,44 @@ enum PairingCardPresentation {
                     text: "Commands: \(otherCommands.joined(separator: ", "))",
                     isElevated: false))
             }
+            let permissions = card.permissions.filter(\.value).keys.sorted()
+            if !permissions.isEmpty {
+                rows.append(AccessRow(
+                    id: "permissions",
+                    symbol: "hand.raised",
+                    text: "Permissions: \(permissions.joined(separator: ", "))",
+                    isElevated: false))
+            }
             return rows
         }
     }
 
-    /// Left, monospaced: stable identity facts (short id, source address).
-    static func identityLine(for card: PairingApprovalCenter.Card) -> String {
-        var parts = ["ID \(self.shortIdentifier(card.subjectId))"]
-        if let ip = self.prettyIP(card.remoteIp) {
-            parts.append(ip)
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    /// Right, trailing: app version and request age.
-    static func metaLine(for card: PairingApprovalCenter.Card, now: Date = Date()) -> String {
-        var parts: [String] = []
-        if let version = card.version?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !version.isEmpty
-        {
-            parts.append("v\(version)")
-        }
-        parts.append(self.relativeRequestTime(for: card, now: now))
-        return parts.joined(separator: " · ")
-    }
-
-    static func versionTooltip(for card: PairingApprovalCenter.Card) -> String {
-        var parts: [String] = []
-        if let version = card.version?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !version.isEmpty
-        {
-            parts.append("App \(version)")
-        }
-        if let core = card.coreVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !core.isEmpty
-        {
-            parts.append("Core \(core)")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    static func relativeRequestTime(for card: PairingApprovalCenter.Card, now: Date = Date()) -> String {
-        let elapsed = now.timeIntervalSince(card.requestedAt)
-        if elapsed < 60 {
-            return "just now"
-        }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: card.requestedAt, relativeTo: now)
-    }
+    private static let modelSymbols = [
+        ("macbook", "macbook"),
+        ("macmini", "macmini"),
+        ("macstudio", "macstudio"),
+        ("macpro", "macpro.gen3"),
+        ("imac", "desktopcomputer"),
+    ]
+    private static let platformSymbols = [
+        (["iphone", "ios"], "iphone"),
+        (["ipad"], "ipad"),
+        (["android"], "smartphone"),
+        (["mac", "darwin"], "laptopcomputer"),
+        (["linux", "windows"], "server.rack"),
+    ]
 
     static func deviceSymbol(for card: PairingApprovalCenter.Card) -> String {
         let model = card.modelIdentifier?.lowercased() ?? ""
-        if model.hasPrefix("macbook") {
-            return "macbook"
+        if let match = self.modelSymbols.first(where: { model.hasPrefix($0.0) }) {
+            return match.1
         }
-        if model.hasPrefix("macmini") {
-            return "macmini"
-        }
-        if model.hasPrefix("macstudio") {
-            return "macstudio"
-        }
-        if model.hasPrefix("macpro") {
-            return "macpro.gen3"
-        }
-        if model.hasPrefix("imac") {
-            return "desktopcomputer"
-        }
-
         let family = (card.deviceFamily ?? "").lowercased()
         let platform = (card.platform ?? "").lowercased()
         let hints = "\(family) \(platform)"
-        if hints.contains("iphone") || hints.contains("ios") {
-            return "iphone"
-        }
-        if hints.contains("ipad") {
-            return "ipad"
-        }
-        if hints.contains("android") {
-            return "smartphone"
-        }
-        if hints.contains("mac") || hints.contains("darwin") {
-            return "laptopcomputer"
-        }
-        if hints.contains("linux") || hints.contains("windows") {
-            return "server.rack"
-        }
-        return "network"
-    }
-
-    static func shortIdentifier(_ id: String) -> String {
-        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > 20 else {
-            return trimmed
-        }
-        return "\(trimmed.prefix(8))...\(trimmed.suffix(7))"
+        return self.platformSymbols.first { tokens, _ in
+            tokens.contains { hints.contains($0) }
+        }?.1 ?? "network"
     }
 
     static func prettyIP(_ ip: String?) -> String? {
@@ -487,6 +420,15 @@ enum PairingCardPresentation {
         }
     }
 
+    private static let scopeLabels = [
+        "operator.admin": "Admin access",
+        "operator.read": "Read OpenClaw data",
+        "operator.write": "Send messages and make changes",
+        "operator.approvals": "Manage approvals",
+        "operator.pairing": "Pair and repair devices",
+        "operator.talk.secrets": "Use Talk credentials",
+    ]
+
     static func friendlyScopes(_ scopes: [String]) -> [(raw: String, text: String)] {
         var seen = Set<String>()
         return scopes.compactMap { scope in
@@ -494,48 +436,60 @@ enum PairingCardPresentation {
             guard !normalized.isEmpty, seen.insert(normalized).inserted else {
                 return nil
             }
-            switch normalized {
-            case "operator.admin":
-                return (normalized, "Admin access")
-            case "operator.read":
-                return (normalized, "Read OpenClaw data")
-            case "operator.write":
-                return (normalized, "Send messages and make changes")
-            case "operator.approvals":
-                return (normalized, "Manage approvals")
-            case "operator.pairing":
-                return (normalized, "Pair and repair devices")
-            case "operator.talk.secrets":
-                return (normalized, "Use Talk credentials")
-            default:
-                return (normalized, normalized)
-            }
+            return (normalized, self.scopeLabels[normalized] ?? normalized)
         }
     }
 
-    static func friendlyCapNames(_ caps: [String]) -> [(raw: String, symbol: String, text: String)] {
+    private static let sessionProviderByCapability = [
+        "codex-app-server-threads": "Codex",
+        "codex-cli-sessions": "Codex",
+        "codex-cli-session-source": "Codex",
+        "claude-sessions": "Claude",
+        "opencode-sessions": "OpenCode",
+        "pi-sessions": "Pi",
+    ]
+
+    private static let capabilityLabels = [
+        "screen": ("rectangle.inset.filled.badge.record", "Screen capture"),
+        "camera": ("camera", "Camera"),
+        "file": ("folder", "File transfer"),
+        "location": ("location", "Location"),
+        "voice": ("mic", "Microphone and voice"),
+        "audio": ("mic", "Microphone and voice"),
+        "canvas": ("paintbrush", "Canvas display"),
+    ]
+
+    static func friendlyCapNames(_ caps: [String]) -> [(id: String, symbol: String, text: String)] {
         var seen = Set<String>()
-        return caps.compactMap { cap in
+        let normalizedCaps = caps.compactMap { cap -> String? in
             let normalized = cap.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !normalized.isEmpty, seen.insert(normalized).inserted else {
                 return nil
             }
-            switch normalized {
-            case "screen":
-                return (normalized, "rectangle.inset.filled.badge.record", "Screen capture")
-            case "camera":
-                return (normalized, "camera", "Camera")
-            case "file":
-                return (normalized, "folder", "File transfer")
-            case "location":
-                return (normalized, "location", "Location")
-            case "voice", "audio":
-                return (normalized, "mic", "Microphone and voice")
-            case "canvas":
-                return (normalized, "paintbrush", "Canvas display")
-            default:
-                return (normalized, "puzzlepiece.extension", self.prettifyRawName(normalized))
+            return normalized
+        }
+
+        var seenSessionProviders = Set<String>()
+        let sessionProviders = normalizedCaps.compactMap { capability -> String? in
+            guard let provider = self.sessionProviderByCapability[capability],
+                  seenSessionProviders.insert(provider).inserted
+            else { return nil }
+            return provider
+        }
+        var renderedSessionGroup = false
+
+        return normalizedCaps.compactMap { normalized in
+            if self.sessionProviderByCapability[normalized] != nil {
+                guard !renderedSessionGroup else { return nil }
+                renderedSessionGroup = true
+                return (
+                    "cap-group:sessions",
+                    "rectangle.stack",
+                    "Sessions: \(sessionProviders.joined(separator: ", "))")
             }
+            let label = self.capabilityLabels[normalized] ??
+                ("puzzlepiece.extension", self.prettifyRawName(normalized))
+            return ("cap:\(normalized)", label.0, label.1)
         }
     }
 
@@ -546,18 +500,6 @@ enum PairingCardPresentation {
         }
         let capitalized = first.prefix(1).uppercased() + first.dropFirst()
         return ([capitalized] + words.dropFirst()).joined(separator: " ")
-    }
-
-    private static func prettyModel(_ modelIdentifier: String?, deviceFamily: String?) -> String? {
-        let model = modelIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let model, !model.isEmpty {
-            return model
-        }
-        let family = deviceFamily?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let family, !family.isEmpty else {
-            return nil
-        }
-        return family
     }
 
     private static func isMac(_ platform: String?) -> Bool {

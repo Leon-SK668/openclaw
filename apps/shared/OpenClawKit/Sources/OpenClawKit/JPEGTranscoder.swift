@@ -3,13 +3,13 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-public enum JPEGTranscodeError: LocalizedError, Sendable {
+enum JPEGTranscodeError: LocalizedError, Sendable {
     case decodeFailed
     case propertiesMissing
     case encodeFailed
     case sizeLimitExceeded(maxBytes: Int, actualBytes: Int)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .decodeFailed:
             "Failed to decode image data"
@@ -23,27 +23,9 @@ public enum JPEGTranscodeError: LocalizedError, Sendable {
     }
 }
 
-public struct JPEGTranscoder: Sendable {
-    public static func clampQuality(_ quality: Double) -> Double {
+struct JPEGTranscoder: Sendable {
+    static func clampQuality(_ quality: Double) -> Double {
         min(1.0, max(0.05, quality))
-    }
-
-    /// Re-encodes image data to JPEG, optionally downscaling so that the *oriented* pixel width is <= `maxWidthPx`.
-    ///
-    /// - Important: This normalizes EXIF orientation (the output pixels are rotated if needed; orientation tag is not
-    ///   relied on).
-    public static func transcodeToJPEG(
-        imageData: Data,
-        maxWidthPx: Int?,
-        quality: Double,
-        maxBytes: Int? = nil) throws -> (data: Data, widthPx: Int, heightPx: Int)
-    {
-        try self.transcodeToJPEG(
-            imageData: imageData,
-            maxWidthPx: maxWidthPx,
-            maxLongEdgePx: nil,
-            quality: quality,
-            maxBytes: maxBytes)
     }
 
     /// Re-encodes image data to JPEG, optionally downscaling so the *oriented* longest edge is <= `maxLongEdgePx`.
@@ -51,10 +33,10 @@ public struct JPEGTranscoder: Sendable {
     /// When `maxLongEdgePx` is provided it takes precedence over `maxWidthPx`.
     /// - Important: This normalizes EXIF orientation (the output pixels are rotated if needed; orientation tag is not
     ///   relied on).
-    public static func transcodeToJPEG(
+    static func transcodeToJPEG(
         imageData: Data,
         maxWidthPx: Int? = nil,
-        maxLongEdgePx: Int?,
+        maxLongEdgePx: Int? = nil,
         quality: Double,
         maxBytes: Int? = nil) throws -> (data: Data, widthPx: Int, heightPx: Int)
     {
@@ -82,7 +64,7 @@ public struct JPEGTranscoder: Sendable {
         let orientedHeight = rotates90 ? pixelWidth : pixelHeight
 
         let maxDim = max(orientedWidth, orientedHeight)
-        var targetMaxPixelSize: Int = {
+        let targetMaxPixelSize: Int = {
             if let maxLongEdgePx, maxLongEdgePx > 0 {
                 guard maxDim > maxLongEdgePx else { return maxDim } // never upscale
                 return maxLongEdgePx
@@ -94,18 +76,31 @@ public struct JPEGTranscoder: Sendable {
             return max(1, Int((Double(maxDim) * scale).rounded(.toNearestOrAwayFromZero)))
         }()
 
-        func encode(maxPixelSize: Int, quality: Double) throws -> (data: Data, widthPx: Int, heightPx: Int) {
-            let thumbOpts: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceShouldCacheImmediately: true,
-            ]
+        return try self
+            .encodeToBudget(maxPixelSize: targetMaxPixelSize, quality: quality, maxBytes: maxBytes) { maxPixelSize in
+                let thumbOpts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
 
-            guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
-                throw JPEGTranscodeError.decodeFailed
+                guard let img = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+                    throw JPEGTranscodeError.decodeFailed
+                }
+                return img
             }
-            let opaqueImage = Self.flattenAlphaIfNeeded(img)
+    }
+
+    static func encodeToBudget(
+        maxPixelSize: Int,
+        quality: Double,
+        maxBytes: Int?,
+        thumbnail: (Int) throws -> CGImage) throws -> (data: Data, widthPx: Int, heightPx: Int)
+    {
+        var targetMaxPixelSize = maxPixelSize
+        func encode(maxPixelSize: Int, quality: Double) throws -> (data: Data, widthPx: Int, heightPx: Int) {
+            let opaqueImage = try Self.flattenAlphaIfNeeded(thumbnail(maxPixelSize))
 
             let out = NSMutableData()
             guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
@@ -127,16 +122,13 @@ public struct JPEGTranscoder: Sendable {
 
         let minQuality = max(0.2, self.clampQuality(quality) * 0.35)
         let minPixelSize = 256
-        var best = try encode(maxPixelSize: targetMaxPixelSize, quality: quality)
-        if best.data.count <= maxBytes {
-            return best
-        }
+        var actualBytes = 0
 
         for _ in 0..<6 {
             var q = self.clampQuality(quality)
             for _ in 0..<6 {
                 let candidate = try encode(maxPixelSize: targetMaxPixelSize, quality: q)
-                best = candidate
+                actualBytes = candidate.data.count
                 if candidate.data.count <= maxBytes {
                     return candidate
                 }
@@ -151,11 +143,7 @@ public struct JPEGTranscoder: Sendable {
             targetMaxPixelSize = nextPixelSize
         }
 
-        if best.data.count > maxBytes {
-            throw JPEGTranscodeError.sizeLimitExceeded(maxBytes: maxBytes, actualBytes: best.data.count)
-        }
-
-        return best
+        throw JPEGTranscodeError.sizeLimitExceeded(maxBytes: maxBytes, actualBytes: actualBytes)
     }
 
     /// JPEG cannot store alpha. Flatten transparent sources over white before encoding so ImageIO does not composite

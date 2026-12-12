@@ -1,211 +1,113 @@
-// Control UI view renders agents utils screen content.
 import { formatByteSize } from "@openclaw/normalization-core";
-import { html, nothing } from "lit";
-import {
-  expandToolGroups,
-  normalizeToolName,
-  resolveToolProfilePolicy,
-} from "../../../../src/agents/tool-policy-shared.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import type { AgentConfig } from "../../../../src/config/types.agents.js";
+import type { GitHubToolIdentityConfig, ToolsConfig } from "../../../../src/config/types.tools.js";
+import { formatAgentRuntimeLabel } from "../../../../src/shared/agent-runtime-display.js";
 import type {
   AgentIdentityResult,
   AgentsFilesListResult,
   AgentsListResult,
-  ModelCatalogEntry,
-  ToolCatalogProfile,
-  ToolsCatalogResult,
 } from "../../api/types.ts";
-import { controlUiPublicAssetPath } from "../../app/public-assets.ts";
+import { t } from "../../i18n/index.ts";
 import { resolveAgentAvatarUrl, resolveAssistantTextAvatar } from "../avatar.ts";
-import { buildQualifiedChatModelValue } from "../chat/model-ref.ts";
-import { normalizeLowercaseStringOrEmpty, normalizeOptionalString } from "../string-coerce.ts";
+import { resolveAgentConfigEntryTarget } from "../config/config-state-model.ts";
+import { normalizeAgentId } from "../sessions/session-key.ts";
 
-export type AgentToolEntry = {
+type AgentRosterEntry = {
   id: string;
-  label: string;
-  description: string;
-  source?: "core" | "plugin";
-  pluginId?: string;
-  optional?: boolean;
-  defaultProfiles?: string[];
-};
-
-export type AgentToolSection = {
-  id: string;
-  label: string;
-  source?: "core" | "plugin";
-  pluginId?: string;
-  tools: AgentToolEntry[];
-};
-
-const FALLBACK_TOOL_SECTIONS: AgentToolSection[] = [
-  {
-    id: "fs",
-    label: "Files",
-    tools: [
-      { id: "read", label: "read", description: "Read file contents" },
-      { id: "write", label: "write", description: "Create or overwrite files" },
-      { id: "edit", label: "edit", description: "Make precise edits" },
-      { id: "apply_patch", label: "apply_patch", description: "Patch files (OpenAI)" },
-    ],
-  },
-  {
-    id: "runtime",
-    label: "Runtime",
-    tools: [
-      { id: "exec", label: "exec", description: "Run shell commands" },
-      { id: "process", label: "process", description: "Manage background processes" },
-    ],
-  },
-  {
-    id: "web",
-    label: "Web",
-    tools: [
-      { id: "web_search", label: "web_search", description: "Search the web" },
-      { id: "web_fetch", label: "web_fetch", description: "Fetch web content" },
-    ],
-  },
-  {
-    id: "memory",
-    label: "Memory",
-    tools: [
-      { id: "memory_search", label: "memory_search", description: "Semantic search" },
-      { id: "memory_get", label: "memory_get", description: "Read memory files" },
-    ],
-  },
-  {
-    id: "sessions",
-    label: "Sessions",
-    tools: [
-      { id: "sessions_list", label: "sessions_list", description: "List sessions" },
-      { id: "sessions_history", label: "sessions_history", description: "Session history" },
-      { id: "sessions_send", label: "sessions_send", description: "Send to session" },
-      { id: "sessions_spawn", label: "sessions_spawn", description: "Spawn sub-agent" },
-      { id: "session_status", label: "session_status", description: "Session status" },
-    ],
-  },
-  {
-    id: "ui",
-    label: "UI",
-    tools: [
-      { id: "browser", label: "browser", description: "Control web browser" },
-      { id: "canvas", label: "canvas", description: "Control canvases" },
-    ],
-  },
-  {
-    id: "messaging",
-    label: "Messaging",
-    tools: [{ id: "message", label: "message", description: "Send messages" }],
-  },
-  {
-    id: "automation",
-    label: "Automation",
-    tools: [
-      { id: "cron", label: "cron", description: "Schedule tasks" },
-      { id: "gateway", label: "gateway", description: "Gateway control" },
-    ],
-  },
-  {
-    id: "nodes",
-    label: "Nodes",
-    tools: [{ id: "nodes", label: "nodes", description: "Nodes + devices" }],
-  },
-  {
-    id: "agents",
-    label: "Agents",
-    tools: [{ id: "agents_list", label: "agents_list", description: "List agents" }],
-  },
-  {
-    id: "media",
-    label: "Media",
-    tools: [{ id: "image", label: "image", description: "Image understanding" }],
-  },
-];
-
-const PROFILE_OPTIONS = [
-  { id: "minimal", label: "Minimal" },
-  { id: "coding", label: "Coding" },
-  { id: "messaging", label: "Messaging" },
-  { id: "full", label: "Full" },
-] as const;
-
-export function resolveToolSections(
-  toolsCatalogResult: ToolsCatalogResult | null,
-): AgentToolSection[] {
-  if (toolsCatalogResult?.groups?.length) {
-    return toolsCatalogResult.groups.map((group) => ({
-      id: group.id,
-      label: group.label,
-      source: group.source,
-      pluginId: group.pluginId,
-      tools: group.tools.map((tool) => ({
-        id: tool.id,
-        label: tool.label,
-        description: tool.description,
-        source: tool.source,
-        pluginId: tool.pluginId,
-        optional: tool.optional,
-        defaultProfiles: [...tool.defaultProfiles],
-      })),
-    }));
-  }
-  return FALLBACK_TOOL_SECTIONS;
-}
-
-export function resolveToolProfileOptions(
-  toolsCatalogResult: ToolsCatalogResult | null,
-): readonly ToolCatalogProfile[] | typeof PROFILE_OPTIONS {
-  if (toolsCatalogResult?.profiles?.length) {
-    return toolsCatalogResult.profiles;
-  }
-  return PROFILE_OPTIONS;
-}
-
-type ToolPolicy = {
-  allow?: string[];
-  deny?: string[];
-};
-
-type AgentConfigEntry = {
-  id: string;
+  kind?: "agent" | "system";
   name?: string;
-  workspace?: string;
-  agentDir?: string;
+  identity?: { name?: string };
+};
+
+/** Ordinary agent targets; system rows remain available to diagnostic surfaces. */
+export function listSelectableAgents<T extends AgentRosterEntry>(agents: readonly T[]): T[] {
+  return agents.filter((agent) => agent.kind !== "system");
+}
+
+export function findSelectableAgent<T extends AgentRosterEntry>(agents: readonly T[], id: string) {
+  const selectedId = normalizeAgentId(id);
+  return agents.find(
+    (agent) => agent.kind !== "system" && normalizeAgentId(agent.id) === selectedId,
+  );
+}
+
+export function selectableAgentsList(agentsList: AgentsListResult): AgentsListResult {
+  return { ...agentsList, agents: listSelectableAgents(agentsList.agents) };
+}
+
+export type AgentDisplayTools = Pick<ToolsConfig, "allow" | "alsoAllow" | "deny"> & {
+  profile?: string;
+  github?: Partial<Pick<GitHubToolIdentityConfig, "profileId" | "gitAuthor">>;
+};
+
+type AgentConfigEntry = Pick<
+  AgentConfig,
+  | "name"
+  | "workspace"
+  | "agentDir"
+  | "decisionModel"
+  | "utilityModel"
+  | "subagents"
+  | "skills"
+  | "fastModeDefault"
+  | "thinkingDefault"
+> & {
   model?: unknown;
-  agentRuntime?: unknown;
-  skills?: string[];
-  tools?: {
-    profile?: string;
-    allow?: string[];
-    alsoAllow?: string[];
-    deny?: string[];
-  };
+  models?: Record<string, { alias?: unknown }>;
+  tools?: AgentDisplayTools;
 };
 
 type ConfigSnapshot = {
   agents?: {
-    defaults?: { workspace?: string; model?: unknown; models?: Record<string, { alias?: string }> };
-    list?: AgentConfigEntry[];
+    defaults?: Pick<
+      AgentConfigEntry,
+      | "workspace"
+      | "model"
+      | "decisionModel"
+      | "utilityModel"
+      | "subagents"
+      | "models"
+      | "skills"
+      | "fastModeDefault"
+    >;
+    entries?: Record<string, AgentConfigEntry>;
   };
-  tools?: {
-    profile?: string;
-    allow?: string[];
-    alsoAllow?: string[];
-    deny?: string[];
-  };
+  tools?: AgentDisplayTools;
 };
 
-export function normalizeAgentLabel(agent: {
-  id: string;
-  name?: string;
-  identity?: { name?: string };
-}) {
+export function normalizeAgentLabel(
+  agent: AgentRosterEntry,
+  hydratedIdentity?: { name?: string } | null,
+) {
+  // Roster labels own operator target identity; workspace identity only fills gaps.
   return (
-    normalizeOptionalString(agent.name) ?? normalizeOptionalString(agent.identity?.name) ?? agent.id
+    normalizeOptionalString(agent.name) ??
+    normalizeOptionalString(agent.identity?.name) ??
+    normalizeOptionalString(hydratedIdentity?.name) ??
+    agent.id
   );
 }
 
-export function assistantAvatarFallbackUrl(basePath: string): string {
-  return controlUiPublicAssetPath("apple-touch-icon.png", basePath);
+export function countAgentLabels(agents: readonly AgentRosterEntry[]) {
+  const counts = new Map<string, number>();
+  for (const agent of agents) {
+    const label = normalizeAgentLabel(agent);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return counts;
+}
+
+export function normalizeAgentTargetLabel(
+  agent: AgentRosterEntry,
+  hydratedIdentity?: Pick<AgentIdentityResult, "name" | "nameSource"> | null,
+) {
+  const resolvedName =
+    hydratedIdentity?.nameSource && hydratedIdentity.nameSource !== "default"
+      ? normalizeOptionalString(hydratedIdentity.name)
+      : undefined;
+  return resolvedName ?? normalizeAgentLabel(agent);
 }
 
 export function resolveAgentTextAvatar(
@@ -218,17 +120,7 @@ export function resolveAgentTextAvatar(
     normalizeOptionalString(agentIdentity?.emoji),
     normalizeOptionalString(agentIdentity?.avatar),
   ];
-  for (const candidate of candidates) {
-    const textAvatar = resolveAssistantTextAvatar(candidate);
-    if (textAvatar) {
-      return textAvatar;
-    }
-  }
-  return null;
-}
-
-export function agentBadgeText(agentId: string, defaultId: string | null) {
-  return defaultId && agentId === defaultId ? "default" : null;
+  return candidates.map(resolveAssistantTextAvatar).find(Boolean) ?? null;
 }
 
 export function formatBytes(bytes?: number) {
@@ -245,8 +137,9 @@ export function formatBytes(bytes?: number) {
 
 export function resolveAgentConfig(config: Record<string, unknown> | null, agentId: string) {
   const cfg = config as ConfigSnapshot | null;
-  const list = cfg?.agents?.list ?? [];
-  const entry = list.find((agent) => agent?.id === agentId);
+  const entry = resolveAgentConfigEntryTarget(config, agentId)?.entry as
+    | AgentConfigEntry
+    | undefined;
   return {
     entry,
     defaults: cfg?.agents?.defaults,
@@ -254,15 +147,22 @@ export function resolveAgentConfig(config: Record<string, unknown> | null, agent
   };
 }
 
-export type AgentContext = {
-  workspace: string;
-  model: string;
-  runtime: string;
-  identityName: string;
-  identityAvatar: string;
-  skillsLabel: string;
-  isDefault: boolean;
-};
+/** The agent's configured primary model, inherited from defaults; null when none is chosen. */
+export function resolveAgentModelPrimary(config: Record<string, unknown> | null, agentId: string) {
+  const { entry, defaults } = resolveAgentConfig(config, agentId);
+  return resolveModelPrimary(entry?.model) ?? resolveModelPrimary(defaults?.model);
+}
+
+/** Resolves the effective skill allowlist, including inherited agent defaults. */
+export function resolveAgentSkillsFilter(config: Record<string, unknown> | null, agentId: string) {
+  const resolved = resolveAgentConfig(config, agentId);
+  const skills = Array.isArray(resolved.entry?.skills)
+    ? resolved.entry.skills
+    : resolved.defaults?.skills;
+  return Array.isArray(skills) ? normalizeStringEntries(skills) : undefined;
+}
+
+export type AgentContext = ReturnType<typeof buildAgentContext>;
 
 export function buildAgentContext(
   agent: AgentsListResult["agents"][number],
@@ -270,22 +170,26 @@ export function buildAgentContext(
   agentFilesList: AgentsFilesListResult | null,
   defaultId: string | null,
   agentIdentity?: AgentIdentityResult | null,
-): AgentContext {
+) {
   const config = resolveAgentConfig(configForm, agent.id);
   const workspaceFromFiles =
     agentFilesList && agentFilesList.agentId === agent.id ? agentFilesList.workspace : null;
   const workspace =
     workspaceFromFiles ||
     config.entry?.workspace ||
-    config.defaults?.workspace ||
     agent.workspace ||
+    config.defaults?.workspace ||
     "default";
-  const modelLabel = config.entry?.model
-    ? resolveModelLabel(config.entry?.model)
-    : config.defaults?.model
-      ? resolveModelLabel(config.defaults?.model)
-      : resolveModelLabel(agent.model);
-  const runtime = resolveAgentRuntimeLabel(agent.agentRuntime);
+  const primary =
+    resolveModelPrimary(config.entry?.model) ??
+    resolveModelPrimary(config.defaults?.model) ??
+    resolveModelPrimary(agent.model);
+  const fallbacks =
+    resolveEffectiveModelFallbacks(config.entry?.model, config.defaults?.model) ??
+    (configForm ? null : resolveModelFallbacks(agent.model));
+  const modelLabel =
+    primary && fallbacks?.length ? `${primary} (+${fallbacks.length} fallback)` : (primary ?? "-");
+  const runtime = formatAgentRuntimeLabel(agent.agentRuntime);
   const identityName =
     normalizeOptionalString(agent.identity?.name) ||
     normalizeOptionalString(agent.name) ||
@@ -295,272 +199,55 @@ export function buildAgentContext(
   const identityAvatar = resolveAgentAvatarUrl(agent, agentIdentity)
     ? "custom"
     : (resolveAgentTextAvatar(agent, agentIdentity) ?? "—");
-  const skillFilter = Array.isArray(config.entry?.skills) ? config.entry?.skills : null;
-  const skillCount = skillFilter?.length ?? null;
+  const skillFilter = resolveAgentSkillsFilter(configForm, agent.id);
   return {
     workspace,
     model: modelLabel,
     runtime,
     identityName,
     identityAvatar,
-    skillsLabel: skillFilter ? `${skillCount} selected` : "all skills",
+    skillsLabel: skillFilter
+      ? t("agents.overview.selectedSkills", { count: String(skillFilter.length) })
+      : t("agents.overview.allSkills"),
     isDefault: Boolean(defaultId && agent.id === defaultId),
   };
 }
 
-export function resolveAgentRuntimeLabel(
-  agentRuntime?: AgentsListResult["agents"][number]["agentRuntime"],
-): string {
-  const id = normalizeOptionalString(agentRuntime?.id) ?? "pi";
-  const fallback = normalizeOptionalString(agentRuntime?.fallback);
-  return fallback ? `${id} (fallback ${fallback})` : id;
-}
-
-export function resolveModelLabel(model?: unknown): string {
-  if (!model) {
-    return "-";
-  }
-  if (typeof model === "string") {
-    return normalizeOptionalString(model) || "-";
-  }
-  if (typeof model === "object" && model) {
-    const record = model as { primary?: string; fallbacks?: string[] };
-    const primary = normalizeOptionalString(record.primary);
-    if (primary) {
-      const fallbackCount = Array.isArray(record.fallbacks) ? record.fallbacks.length : 0;
-      return fallbackCount > 0 ? `${primary} (+${fallbackCount} fallback)` : primary;
-    }
-  }
-  return "-";
-}
-
-export function normalizeModelValue(label: string): string {
-  const match = label.match(/^(.+) \(\+\d+ fallback\)$/);
-  return match ? match[1] : label;
-}
-
 export function resolveModelPrimary(model?: unknown): string | null {
-  if (!model) {
+  if (typeof model === "string") {
+    return normalizeOptionalString(model) ?? null;
+  }
+  if (!model || typeof model !== "object") {
     return null;
   }
-  if (typeof model === "string") {
-    const trimmed = normalizeOptionalString(model);
-    return trimmed || null;
-  }
-  if (typeof model === "object" && model) {
-    const record = model as Record<string, unknown>;
-    const candidate =
-      typeof record.primary === "string"
-        ? record.primary
-        : typeof record.model === "string"
-          ? record.model
-          : typeof record.id === "string"
-            ? record.id
-            : typeof record.value === "string"
-              ? record.value
-              : null;
-    const primary = normalizeOptionalString(candidate);
-    return primary || null;
-  }
-  return null;
+  const record = model as Record<string, unknown>;
+  const candidate = [record.primary, record.model, record.id, record.value].find(
+    (value) => typeof value === "string",
+  );
+  return normalizeOptionalString(candidate) ?? null;
 }
 
 export function resolveModelFallbacks(model?: unknown): string[] | null {
-  if (!model || typeof model === "string") {
+  if (!model || typeof model !== "object") {
     return null;
   }
-  if (typeof model === "object" && model) {
-    const record = model as Record<string, unknown>;
-    const fallbacks = Array.isArray(record.fallbacks)
-      ? record.fallbacks
-      : Array.isArray(record.fallback)
-        ? record.fallback
-        : null;
-    return fallbacks
-      ? fallbacks.filter((entry): entry is string => typeof entry === "string")
+  const record = model as Record<string, unknown>;
+  const fallbacks = Array.isArray(record.fallbacks)
+    ? record.fallbacks
+    : Array.isArray(record.fallback)
+      ? record.fallback
       : null;
-  }
-  return null;
+  return fallbacks ? fallbacks.filter((entry): entry is string => typeof entry === "string") : null;
 }
 
-export function resolveEffectiveModelFallbacks(
+function resolveEffectiveModelFallbacks(
   entryModel?: unknown,
   defaultModel?: unknown,
 ): string[] | null {
-  return resolveModelFallbacks(entryModel) ?? resolveModelFallbacks(defaultModel);
-}
-
-export function parseFallbackList(value: string): string[] {
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-type ConfiguredModelOption = {
-  value: string;
-  label: string;
-};
-
-function resolveConfiguredModels(
-  configForm: Record<string, unknown> | null,
-): ConfiguredModelOption[] {
-  const cfg = configForm as ConfigSnapshot | null;
-  const models = cfg?.agents?.defaults?.models;
-  if (!models || typeof models !== "object") {
-    return [];
-  }
-  const options: ConfiguredModelOption[] = [];
-  for (const [modelId, modelRaw] of Object.entries(models)) {
-    const trimmed = modelId.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const alias =
-      modelRaw && typeof modelRaw === "object" && "alias" in modelRaw
-        ? typeof (modelRaw as { alias?: unknown }).alias === "string"
-          ? (modelRaw as { alias?: string }).alias?.trim()
-          : undefined
-        : undefined;
-    const label = alias && alias !== trimmed ? `${alias} (${trimmed})` : trimmed;
-    options.push({ value: trimmed, label });
-  }
-  return options;
-}
-
-export function buildModelOptions(
-  configForm: Record<string, unknown> | null,
-  current?: string | null,
-  catalog?: ModelCatalogEntry[],
-  selected?: string | null,
-) {
-  const seen = new Set<string>();
-  const options: ConfiguredModelOption[] = [];
-  const selectedKey = selected ? normalizeLowercaseStringOrEmpty(selected) : null;
-  const addOption = (value: string, label: string) => {
-    const key = normalizeLowercaseStringOrEmpty(value);
-    if (seen.has(key)) {
-      return;
-    }
-    seen.add(key);
-    options.push({ value, label });
-  };
-
-  for (const opt of resolveConfiguredModels(configForm)) {
-    addOption(opt.value, opt.label);
-  }
-
-  if (catalog) {
-    for (const entry of catalog) {
-      const provider = entry.provider?.trim();
-      const value = buildQualifiedChatModelValue(entry.id, provider);
-      const label = provider ? `${entry.id} · ${provider}` : entry.id;
-      addOption(value, label);
-    }
-  }
-
-  if (current && !seen.has(normalizeLowercaseStringOrEmpty(current))) {
-    options.unshift({ value: current, label: `Current (${current})` });
-  }
-
-  if (options.length === 0) {
-    return nothing;
-  }
-  return options.map(
-    (option) => html`
-      <option
-        value=${option.value}
-        ?selected=${selectedKey === normalizeLowercaseStringOrEmpty(option.value)}
-      >
-        ${option.label}
-      </option>
-    `,
+  // An agent-owned primary is strict; only an inherited primary can use
+  // the global fallback chain, matching the Gateway's model routing.
+  return (
+    resolveModelFallbacks(entryModel) ??
+    (resolveModelPrimary(entryModel) ? [] : resolveModelFallbacks(defaultModel))
   );
-}
-
-type CompiledPattern =
-  | { kind: "all" }
-  | { kind: "exact"; value: string }
-  | { kind: "regex"; value: RegExp };
-
-function compilePattern(pattern: string): CompiledPattern {
-  const normalized = normalizeToolName(pattern);
-  if (!normalized) {
-    return { kind: "exact", value: "" };
-  }
-  if (normalized === "*") {
-    return { kind: "all" };
-  }
-  if (!normalized.includes("*")) {
-    return { kind: "exact", value: normalized };
-  }
-  const escaped = normalized.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&");
-  return { kind: "regex", value: new RegExp(`^${escaped.replaceAll("\\*", ".*")}$`) };
-}
-
-function compilePatterns(patterns?: string[]): CompiledPattern[] {
-  if (!Array.isArray(patterns)) {
-    return [];
-  }
-  return expandToolGroups(patterns)
-    .map(compilePattern)
-    .filter((pattern) => {
-      return pattern.kind !== "exact" || pattern.value.length > 0;
-    });
-}
-
-function matchesAny(name: string, patterns: CompiledPattern[]) {
-  for (const pattern of patterns) {
-    if (pattern.kind === "all") {
-      return true;
-    }
-    if (pattern.kind === "exact" && name === pattern.value) {
-      return true;
-    }
-    if (pattern.kind === "regex" && pattern.value.test(name)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function isAllowedByPolicy(name: string, policy?: ToolPolicy) {
-  if (!policy) {
-    return true;
-  }
-  const normalized = normalizeToolName(name);
-  const deny = compilePatterns(policy.deny);
-  if (matchesAny(normalized, deny)) {
-    return false;
-  }
-  const allow = compilePatterns(policy.allow);
-  if (allow.length === 0) {
-    return true;
-  }
-  if (matchesAny(normalized, allow)) {
-    return true;
-  }
-  if (normalized === "apply_patch" && matchesAny("exec", allow)) {
-    return true;
-  }
-  return false;
-}
-
-export function matchesList(name: string, list?: string[]) {
-  if (!Array.isArray(list) || list.length === 0) {
-    return false;
-  }
-  const normalized = normalizeToolName(name);
-  const patterns = compilePatterns(list);
-  if (matchesAny(normalized, patterns)) {
-    return true;
-  }
-  if (normalized === "apply_patch" && matchesAny("exec", patterns)) {
-    return true;
-  }
-  return false;
-}
-
-export function resolveToolProfile(profile: string) {
-  return resolveToolProfilePolicy(profile) ?? undefined;
 }

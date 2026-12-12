@@ -1,5 +1,4 @@
 /**
- * Interactive onboarding command entrypoint.
  *
  * It wires the Clack prompter to the setup wizard and restores terminal state
  * on every exit path so canceled setup cannot leave stdin paused.
@@ -27,7 +26,7 @@ export async function runInteractiveSetup(
 }
 
 /**
- * Opens the Crestodian onboarding conversation used by the guided escape hatch.
+ * Opens the OpenClaw onboarding conversation used by the guided escape hatch.
  * The first-run greeting proposes a setup plan and keeps subsequent setup and
  * agent handoff in the same conversation.
  */
@@ -42,12 +41,25 @@ export async function runConversationalOnboarding(
     runtime.exit(1);
     return;
   }
-  const { runCrestodian } = await import("../crestodian/crestodian.js");
-  await runCrestodian(
+  const { captureRuntimeConfigAsyncReader } = await import("../config/io.js");
+  await captureRuntimeConfigAsyncReader()();
+  const { activateStandaloneSetupSecrets } =
+    await import("../system-agent/standalone-secrets-runtime.js");
+  await activateStandaloneSetupSecrets();
+  const { verifySetupInference } = await import("../system-agent/setup-inference.js");
+  const inference = await verifySetupInference({ runtime, bindSession: true });
+  if (!inference.ok) {
+    runtime.error(`OpenClaw requires working inference: ${inference.error}`);
+    runtime.exit(1);
+    return;
+  }
+  const { runSystemAgent } = await import("../system-agent/system-agent.js");
+  await runSystemAgent(
     {
       welcomeVariant: "onboarding",
       ...(opts.workspace ? { setupWorkspace: opts.workspace } : {}),
-      ...(opts.acceptRisk === true ? { setupAcceptRisk: true } : {}),
+      ...(opts.agentName ? { setupAgentName: opts.agentName } : {}),
+      verifiedInference: inference.binding,
     },
     runtime,
   );

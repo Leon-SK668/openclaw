@@ -1,25 +1,19 @@
-// Builds transcript summaries and normalized transcript metadata.
-import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
-import type { TranscriptSessionDescriptor, TranscriptUtterance } from "./provider-types.js";
-
-/**
- * Lightweight transcript summarization and markdown rendering.
- *
- * This is a deterministic heuristic summary used for captured/imported
- * transcripts when no model-backed summarizer is involved.
- */
-/** Summary artifact written alongside transcript sessions. */
-export type TranscriptsSummary = {
-  sessionId: string;
-  title: string;
-  generatedAt: string;
-  overview: string;
-  transcript: string[];
-  decisions: string[];
-  actionItems: string[];
-  risks: string[];
-  utteranceCount: number;
-};
+import {
+  normalizeStringEntries,
+  normalizeUniqueStringEntries,
+} from "@openclaw/normalization-core/string-normalization";
+import { sanitizeTerminalText } from "../../packages/terminal-core/src/safe-text.js";
+import {
+  createTranscriptSpeakerLabels,
+  formatTranscriptTurn,
+  presentTranscriptTurns,
+  type TranscriptDisplayTurn,
+} from "./speaker-labels.js";
+import type {
+  TranscriptSessionDescriptor,
+  TranscriptUtterance,
+  TranscriptsSummary,
+} from "./types.js";
 
 const ACTION_PATTERNS =
   /\b(todo|action|follow up|follow-up|assign|owner|next step|ship|fix|send|schedule)\b/i;
@@ -27,50 +21,69 @@ const DECISION_PATTERNS = /\b(decided|decision|we will|we'll|agreed|approved|go 
 const RISK_PATTERNS =
   /\b(risk|blocked|blocker|concern|issue|problem|unknown|deadline|privacy|security)\b/i;
 
-function firstSentences(utterances: TranscriptUtterance[], limit: number): string {
+function firstSentences(utterances: TranscriptDisplayTurn[], limit: number): string {
   const text = normalizeStringEntries(utterances.map((utterance) => utterance.text)).join(" ");
-  const sentences = text.match(/[^.!?]+[.!?]?/g) ?? [];
-  return normalizeStringEntries(sentences.slice(0, limit)).join(" ");
-}
-
-function collectMatches(utterances: TranscriptUtterance[], pattern: RegExp): string[] {
-  return utterances
-    .filter((utterance) => pattern.test(utterance.text))
-    .map(formatSpeakerLine)
-    .filter(Boolean)
-    .slice(0, 12);
-}
-
-function formatSpeakerLine(utterance: TranscriptUtterance): string {
-  const text = utterance.text.trim();
-  if (!text) {
-    return "";
+  const sentences: string[] = [];
+  for (const match of text.matchAll(/[^.!?]+[.!?]?/g)) {
+    sentences.push(match[0]);
+    // Whitespace-only matches count toward the limit before normalization.
+    if (sentences.length >= limit) {
+      break;
+    }
   }
-  const speaker = utterance.speaker?.label?.trim();
-  return speaker ? `${speaker}: ${text}` : text;
+  return normalizeStringEntries(sentences).join(" ");
 }
 
-function formatTranscript(utterances: TranscriptUtterance[]): string[] {
-  return utterances.map(formatSpeakerLine).filter(Boolean);
+function collectMatches(utterances: TranscriptDisplayTurn[], pattern: RegExp): string[] {
+  const matches: string[] = [];
+  utterances.some((utterance) => {
+    if (pattern.test(utterance.text)) {
+      matches.push(formatTranscriptTurn(utterance));
+    }
+    return matches.length >= 12;
+  });
+  return matches;
 }
 
-/** Build a deterministic summary from transcript utterances. */
-export function summarizeTranscripts(params: {
-  session: TranscriptSessionDescriptor;
-  utterances: TranscriptUtterance[];
-}): TranscriptsSummary {
-  const title = params.session.title?.trim() || "Transcripts";
-  const overview = firstSentences(params.utterances, 4) || "No transcript captured yet.";
+/** Prepare notes for direct callers that supply original capture utterances. */
+export function summarizeTranscripts(
+  params: { session: TranscriptSessionDescriptor; utterances: TranscriptUtterance[] },
+  speakerLabel = createTranscriptSpeakerLabels(),
+): TranscriptsSummary {
+  const turns = presentTranscriptTurns(
+    params.utterances.map((row) => ({
+      text: row.text,
+      startedAt: row.startedAt,
+      speakerLabel: speakerLabel(row.speaker?.id, row.speaker?.label),
+    })),
+  );
+  return summarizeTranscriptTurns(params.session, turns, params.utterances.length);
+}
+
+/** Summarize already-presented turns in speech order. The count includes filtered rows. */
+export function summarizeTranscriptTurns(
+  session: TranscriptSessionDescriptor,
+  utterances: TranscriptDisplayTurn[],
+  utteranceCount: number,
+): TranscriptsSummary {
+  const title = sanitizeTerminalText(session.title ?? "").trim() || "Transcripts";
+  const overview =
+    firstSentences(utterances, 4) ||
+    (session.stoppedAt ? "No usable speech was captured." : "No transcript captured yet.");
   return {
-    sessionId: params.session.sessionId,
+    sessionId: session.sessionId,
     title,
     generatedAt: new Date().toISOString(),
     overview,
-    transcript: formatTranscript(params.utterances),
-    decisions: collectMatches(params.utterances, DECISION_PATTERNS),
-    actionItems: collectMatches(params.utterances, ACTION_PATTERNS),
-    risks: collectMatches(params.utterances, RISK_PATTERNS),
-    utteranceCount: params.utterances.length,
+    participants: normalizeUniqueStringEntries(
+      utterances.map((utterance) => utterance.speakerLabel),
+    ),
+    source: "heuristic",
+    transcript: utterances.map(formatTranscriptTurn),
+    decisions: collectMatches(utterances, DECISION_PATTERNS),
+    actionItems: collectMatches(utterances, ACTION_PATTERNS),
+    risks: collectMatches(utterances, RISK_PATTERNS),
+    utteranceCount,
   };
 }
 
@@ -84,13 +97,14 @@ export function renderTranscriptsMarkdown(summary: TranscriptsSummary): string {
     `# ${summary.title}`,
     "",
     `Generated: ${summary.generatedAt}`,
-    `Session: ${summary.sessionId}`,
+    `Session: ${sanitizeTerminalText(summary.sessionId)}`,
     "",
     "## Overview",
     summary.overview,
     "",
-    "## Transcript",
-    renderList(summary.transcript),
+    "## Participants",
+    // Persisted summaries from before participant metadata remain renderable.
+    renderList(summary.participants ?? []),
     "",
     "## Decisions",
     renderList(summary.decisions),
@@ -100,6 +114,10 @@ export function renderTranscriptsMarkdown(summary: TranscriptsSummary): string {
     "",
     "## Risks",
     renderList(summary.risks),
+    "",
+    // Keep notes ahead of the transcript for bounded readers such as tool show.
+    "## Transcript",
+    renderList(summary.transcript),
     "",
     `Transcript utterances: ${summary.utteranceCount}`,
   ].join("\n");

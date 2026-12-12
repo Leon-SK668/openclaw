@@ -1,19 +1,21 @@
-// Per-(account, database) high-water of the last dispatched chat.db rowid. On
-// startup it is passed to imsg `watch.subscribe` as `since_rowid` so imsg
-// replays the rows that landed while the gateway was down (downtime recovery),
-// then tails live. The GUID dedupe makes over-replay safe — anything already
-// handled is dropped — so this needs none of the cursor/retry bookkeeping the
-// old catchup subsystem carried. The database identity is part of the store key
-// (not just a number per account): a high-water from one chat.db must never seed
+// Per-(account, database) high-water of the last durably admitted chat.db rowid.
+// It advances only after the SQLite ingress enqueue, then seeds `since_rowid`
+// on startup. GUID-keyed ingress tombstones make over-replay safe, while rows
+// journaled before a crash resume from the queue. The store key also includes
+// the database identity: a high-water from one chat.db must never seed
 // since_rowid for a different one, or repointing `dbPath`/`remoteHost` to a
-// lower-rowid database silently suppresses every row in it forever (#99638).
+// lower-rowid database silently suppresses every row in it forever.
 import { createHash } from "node:crypto";
-import os from "node:os";
 import path from "node:path";
+import { resolveIMessageHomeDir } from "../cli-path.js";
 import { getIMessageRuntime } from "../runtime.js";
 
-export const IMESSAGE_RECOVERY_CURSOR_NAMESPACE = "imessage.recovery-cursor";
-export const IMESSAGE_RECOVERY_CURSOR_MAX_ENTRIES = 64;
+const IMESSAGE_RECOVERY_CURSOR_NAMESPACE = "imessage.recovery-cursor";
+const IMESSAGE_RECOVERY_CURSOR_MAX_ENTRIES = 64;
+const RECOVERY_CURSOR_STORE_OPTIONS = {
+  namespace: IMESSAGE_RECOVERY_CURSOR_NAMESPACE,
+  maxEntries: IMESSAGE_RECOVERY_CURSOR_MAX_ENTRIES,
+};
 
 // Retired catchup cursor, seeded into the recovery cursor once on upgrade (see
 // loadIMessageRecoveryCursor) so a user who had catchup enabled still recovers
@@ -22,27 +24,10 @@ const LEGACY_CATCHUP_CURSOR_NAMESPACE = "imessage.catchup-cursors";
 const LEGACY_CATCHUP_CURSOR_MAX_ENTRIES = 256;
 
 type RecoveryCursor = { lastRowid: number };
+let cursorWrites: Promise<unknown> = Promise.resolve();
 
 function openRecoveryCursorStore() {
-  return getIMessageRuntime().state.openSyncKeyedStore<RecoveryCursor>({
-    namespace: IMESSAGE_RECOVERY_CURSOR_NAMESPACE,
-    maxEntries: IMESSAGE_RECOVERY_CURSOR_MAX_ENTRIES,
-  });
-}
-
-// Mirrors monitor-provider's local Messages home resolution (HOME first, then
-// os.homedir) so the identity's default path matches the database the monitor
-// actually watches.
-function localMessagesHomeDir(): string | undefined {
-  const home = process.env.HOME?.trim();
-  if (home) {
-    return home;
-  }
-  try {
-    return os.homedir().trim() || undefined;
-  } catch {
-    return undefined;
-  }
+  return getIMessageRuntime().state.openKeyedStoreV2<RecoveryCursor>(RECOVERY_CURSOR_STORE_OPTIONS);
 }
 
 // Canonicalize a local chat.db path (expand a leading ~, then resolve) so the
@@ -50,7 +35,7 @@ function localMessagesHomeDir(): string | undefined {
 function normalizeLocalDbPath(dbPath: string): string {
   let resolved = dbPath.trim();
   if (resolved.startsWith("~")) {
-    const home = localMessagesHomeDir();
+    const home = resolveIMessageHomeDir();
     if (home) {
       resolved = path.join(home, resolved.slice(1).replace(/^\/+/, ""));
     }
@@ -86,7 +71,7 @@ export function resolveIMessageRecoveryCursorDbIdentity(params: {
   const cliPath = params.cliPath?.trim();
   const isDefaultCli = !cliPath || cliPath === "imsg" || path.basename(cliPath) === "imsg";
   if (isDefaultCli) {
-    const home = localMessagesHomeDir();
+    const home = resolveIMessageHomeDir();
     return home
       ? `local:${normalizeLocalDbPath(path.join(home, "Library", "Messages", "chat.db"))}`
       : "local:default";
@@ -94,99 +79,171 @@ export function resolveIMessageRecoveryCursorDbIdentity(params: {
   return `local:cli:${cliPath}`;
 }
 
-// Composite key: one high-water per (account, database). The NUL separator
-// cannot appear in an account id or identity string, so a composite key never
-// collides with the legacy account-only key adopted below.
+// Composite key: one high-water per (account, database), hashed like the other
+// iMessage plugin-state keys. Keys must be portable to PostgreSQL (no NUL) and
+// bounded in length; a hex digest of the encoded pair is both, and does not
+// collide with the legacy account-only key adopted below.
 function recoveryCursorStoreKey(accountId: string, dbIdentity: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([accountId, dbIdentity]), "utf8")
+    .digest("hex")
+    .slice(0, 32);
+}
+
+// Legacy composite key containing a NUL separator. Only SQLite could store it.
+function legacyNulRecoveryCursorStoreKey(accountId: string, dbIdentity: string): string {
   return `${accountId}\u0000${dbIdentity}`;
 }
 
-function readRecoveryCursor(accountId: string, dbIdentity: string): number | null {
-  try {
-    const store = openRecoveryCursorStore();
-    const key = recoveryCursorStoreKey(accountId, dbIdentity);
-    const value = store.lookup(key);
-    if (value) {
-      return Number.isFinite(value.lastRowid) ? value.lastRowid : null;
+type RecoveryCursorUpdate =
+  | { kind: "advance"; rowid: number }
+  | { kind: "rewind"; rowid: number; expectedRowid: number };
+
+function decideRecoveryCursorUpdate(
+  current: RecoveryCursor | undefined,
+  update: RecoveryCursorUpdate,
+): RecoveryCursor | undefined {
+  if (update.kind === "rewind") {
+    if (current?.lastRowid !== update.expectedRowid) {
+      return undefined;
     }
-    // One-time upgrade adoption: cursors written before database scoping were
-    // keyed by accountId alone. Adopt such an entry for the active database so
-    // the upgrade restart still replays downtime rows, then consume it so a
-    // later dbPath change cannot inherit this database's high-water.
-    const legacy = store.consume(accountId);
-    if (legacy && Number.isFinite(legacy.lastRowid)) {
-      store.register(key, { lastRowid: legacy.lastRowid });
-      return legacy.lastRowid;
-    }
-    return null;
-  } catch {
-    return null;
+  } else if (current && current.lastRowid >= update.rowid) {
+    return undefined;
   }
+  return { lastRowid: update.rowid };
+}
+
+function applyRecoveryCursorUpdate(
+  key: string,
+  update: RecoveryCursorUpdate,
+): Promise<RecoveryCursor | undefined> {
+  // This module owns cursor writes. Serialize ordinary concurrent completions;
+  // direct writes by another owner during this operation are best effort.
+  const write = cursorWrites.then(async () => {
+    const store = openRecoveryCursorStore();
+    const current = await store.lookup(key);
+    const next = decideRecoveryCursorUpdate(current, update);
+    if (!next) {
+      return current;
+    }
+    await store.register(key, next);
+    return next;
+  });
+  cursorWrites = write.catch(() => {});
+  return write;
+}
+
+async function readRecoveryCursor(accountId: string, dbIdentity: string): Promise<number | null> {
+  const store = openRecoveryCursorStore();
+  const key = recoveryCursorStoreKey(accountId, dbIdentity);
+  const value = await store.lookup(key);
+  if (value) {
+    return Number.isFinite(value.lastRowid) ? value.lastRowid : null;
+  }
+  // One-time upgrade adoption, newest first. SQLite installs may hold this
+  // database's cursor under the NUL-separated composite key; PostgreSQL rejects
+  // NUL in key operations, so find it by listing the namespace (bounded by
+  // maxEntries) instead of looking it up. Older cursors were keyed by accountId
+  // alone: adopt one for the active database so the upgrade restart still
+  // replays downtime rows, then consume it so a later dbPath change cannot
+  // inherit this database's high-water.
+  const nulKey = legacyNulRecoveryCursorStoreKey(accountId, dbIdentity);
+  const hasNulKey = (await store.entries()).some((entry) => entry.key === nulKey);
+  const legacy = await store.consume(hasNulKey ? nulKey : accountId);
+  if (legacy && Number.isFinite(legacy.lastRowid)) {
+    await store.registerIfAbsent(key, { lastRowid: legacy.lastRowid });
+    const adopted = await store.lookup(key);
+    return adopted && Number.isFinite(adopted.lastRowid) ? adopted.lastRowid : null;
+  }
+  return null;
 }
 
 // One-time, self-cleaning migration: when the recovery cursor is empty (first
 // startup after upgrade or a fresh install), seed it from the retired catchup
 // cursor's lastSeenRowid and consume the legacy entry so this never runs again.
-function migrateLegacyCatchupCursor(accountId: string, dbIdentity: string): number | null {
+async function migrateLegacyCatchupCursor(
+  accountId: string,
+  dbIdentity: string,
+): Promise<number | null> {
+  const legacy = getIMessageRuntime().state.openKeyedStoreV2<{ lastSeenRowid?: unknown }>({
+    namespace: LEGACY_CATCHUP_CURSOR_NAMESPACE,
+    maxEntries: LEGACY_CATCHUP_CURSOR_MAX_ENTRIES,
+  });
+  const key = createHash("sha256").update(accountId, "utf8").digest("hex").slice(0, 32);
+  const value = await legacy.consume(key);
+  const rowid =
+    typeof value?.lastSeenRowid === "number" && Number.isFinite(value.lastSeenRowid)
+      ? value.lastSeenRowid
+      : null;
+  if (rowid !== null) {
+    await advanceIMessageRecoveryCursor(accountId, dbIdentity, rowid);
+  }
+  return rowid;
+}
+
+async function reconcileRecoveryCursorToWatermark(
+  accountId: string,
+  dbIdentity: string,
+  cursorRowid: number | null,
+  watermarkRowid: number | null,
+): Promise<number | null> {
+  if (cursorRowid === null || watermarkRowid === null || cursorRowid <= watermarkRowid) {
+    return cursorRowid;
+  }
   try {
-    const legacy = getIMessageRuntime().state.openSyncKeyedStore<{ lastSeenRowid?: unknown }>({
-      namespace: LEGACY_CATCHUP_CURSOR_NAMESPACE,
-      maxEntries: LEGACY_CATCHUP_CURSOR_MAX_ENTRIES,
+    const current = await applyRecoveryCursorUpdate(recoveryCursorStoreKey(accountId, dbIdentity), {
+      kind: "rewind",
+      rowid: watermarkRowid,
+      expectedRowid: cursorRowid,
     });
-    const key = createHash("sha256").update(accountId, "utf8").digest("hex").slice(0, 32);
-    const value = legacy.consume(key);
-    const rowid =
-      typeof value?.lastSeenRowid === "number" && Number.isFinite(value.lastSeenRowid)
-        ? value.lastSeenRowid
-        : null;
-    if (rowid !== null) {
-      advanceIMessageRecoveryCursor(accountId, dbIdentity, rowid);
-    }
-    return rowid;
+    return current?.lastRowid ?? watermarkRowid;
   } catch {
-    return null;
+    return watermarkRowid;
   }
 }
 
 /**
- * Last dispatched rowid for this account on `dbIdentity`, or null when none is
- * recorded yet (including when the only stored cursor belongs to a different
- * database).
+ * Last durably admitted rowid for this account on `dbIdentity`, or null when
+ * none is recorded yet (including when the only stored cursor belongs to a
+ * different database).
  */
-export function loadIMessageRecoveryCursor(
+export async function loadIMessageRecoveryCursor(
   accountId: string,
   dbIdentity: string,
-  options: { migrateLegacyCatchup?: boolean } = {},
-): number | null {
-  const current = readRecoveryCursor(accountId, dbIdentity);
+  options: { watermarkRowid?: number | null } = {},
+): Promise<number | null> {
+  const watermarkRowid =
+    typeof options.watermarkRowid === "number" && Number.isFinite(options.watermarkRowid)
+      ? options.watermarkRowid
+      : null;
+  const current = await readRecoveryCursor(accountId, dbIdentity);
   if (current !== null) {
-    return current;
+    return await reconcileRecoveryCursorToWatermark(accountId, dbIdentity, current, watermarkRowid);
   }
-  if (options.migrateLegacyCatchup === false) {
-    return null;
-  }
-  return migrateLegacyCatchupCursor(accountId, dbIdentity);
+  return await reconcileRecoveryCursorToWatermark(
+    accountId,
+    dbIdentity,
+    await migrateLegacyCatchupCursor(accountId, dbIdentity),
+    watermarkRowid,
+  );
 }
 
 /** Advance the cursor forward to `rowid` (monotonic per database; never rewinds). */
-export function advanceIMessageRecoveryCursor(
+export async function advanceIMessageRecoveryCursor(
   accountId: string,
   dbIdentity: string,
   rowid: number,
-): void {
+): Promise<void> {
   if (!Number.isFinite(rowid)) {
     return;
   }
   try {
-    const store = openRecoveryCursorStore();
-    const key = recoveryCursorStoreKey(accountId, dbIdentity);
-    const current = store.lookup(key);
-    if (current && current.lastRowid >= rowid) {
-      return;
-    }
-    store.register(key, { lastRowid: rowid });
+    await applyRecoveryCursorUpdate(recoveryCursorStoreKey(accountId, dbIdentity), {
+      kind: "advance",
+      rowid,
+    });
   } catch {
     // Best effort: a failed cursor write just means we replay a little more
-    // next startup, which the dedupe absorbs.
+    // next startup, which durable ingress tombstones reject by GUID.
   }
 }

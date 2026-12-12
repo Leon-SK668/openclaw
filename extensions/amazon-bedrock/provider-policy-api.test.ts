@@ -21,7 +21,15 @@ describe("amazon-bedrock provider-policy-api", () => {
     expect(profile?.defaultLevel).toBe("adaptive");
   });
 
-  it("caps Bedrock Claude Sonnet 4.6 at high effort", () => {
+  it("offers only the five always-on Ergo efforts", () => {
+    const profile = resolveThinkingProfile({
+      provider: "amazon-bedrock",
+      modelId: "amazon-bedrock/global.amazon.ergo-1.0",
+    });
+    expect(profile?.levels.map(({ id }) => id)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("offers Bedrock Claude Sonnet 4.6 its native max effort", () => {
     const profile = resolveThinkingProfile({
       provider: "amazon-bedrock",
       modelId: "amazon-bedrock/global.anthropic.claude-sonnet-4-6",
@@ -34,43 +42,30 @@ describe("amazon-bedrock provider-policy-api", () => {
       "medium",
       "high",
       "adaptive",
-    ]);
-  });
-
-  it("leaves Bedrock Claude Opus 4.8 thinking off by default with max effort available", () => {
-    const profile = resolveThinkingProfile({
-      provider: "amazon-bedrock",
-      modelId:
-        "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-8",
-    });
-
-    expect(profile?.levels.map((level) => level.id)).toEqual([
-      "off",
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "adaptive",
       "max",
     ]);
-    expect(profile?.defaultLevel).toBe("off");
   });
 
-  it("exposes max thinking for Bedrock Claude Opus 4.7 refs", () => {
-    expect(
-      resolveThinkingProfile({
-        provider: "amazon-bedrock",
-        modelId:
-          "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-4-7",
-      })?.levels.map((level) => level.id),
-    ).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max"]);
-  });
+  it.each(["global.anthropic.claude-opus-4-70"])(
+    "does not treat numeric Opus version prefixes as supported models: %s",
+    (modelId) => {
+      const profile = resolveThinkingProfile({ provider: "amazon-bedrock", modelId });
+
+      expect(profile?.levels.map((level) => level.id)).toEqual([
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+      ]);
+      expect(profile?.defaultLevel).toBeUndefined();
+    },
+  );
 
   it.each([
     {
       canonicalModelId: "claude-fable-5",
-      defaultLevel: "high",
+      defaultLevel: "medium",
       preservesCatalogOptOut: true,
     },
     {

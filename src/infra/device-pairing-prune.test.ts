@@ -1,20 +1,52 @@
 // Covers silent-pairing approval provenance and superseded-record pruning.
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { closeOpenClawStateDatabaseByPathAsync } from "../state/openclaw-state-db-cache.js";
+import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
 import { createSuiteTempRootTracker } from "../test-helpers/temp-dir.js";
+import { approveBootstrapDevicePairing, approveDevicePairing } from "./device-pairing-approval.js";
 import {
-  approveBootstrapDevicePairing,
-  approveDevicePairing,
   getPairedDevice,
+  hasPairedCardRenderer,
   listDevicePairing,
   pruneSupersededSilentPairedDevices,
   requestDevicePairing,
-  type PairedDeviceApprovalKind,
+  withPairedDeviceRecords,
 } from "./device-pairing.js";
 
 const suiteRootTracker = createSuiteTempRootTracker({ prefix: "openclaw-device-pairing-prune-" });
+type PairedDeviceApprovalKind = NonNullable<
+  Parameters<typeof approveDevicePairing>[1]["approvedVia"]
+>;
+
+const suiteStateDirs: string[] = [];
 
 async function makeBaseDir(): Promise<string> {
-  return await suiteRootTracker.make("case");
+  const baseDir = await suiteRootTracker.make("case");
+  suiteStateDirs.push(baseDir);
+  return baseDir;
+}
+
+async function cleanupSuite(): Promise<void> {
+  for (const baseDir of suiteStateDirs) {
+    await closeOpenClawStateDatabaseByPathAsync(
+      resolveOpenClawStateSqlitePath({ OPENCLAW_STATE_DIR: baseDir }),
+    );
+  }
+  suiteStateDirs.length = 0;
+  await suiteRootTracker.cleanup();
+}
+
+// Rewrites a paired record without approvedVia to simulate approvals that
+// predate provenance tracking.
+async function stripApprovalProvenance(baseDir: string, deviceId: string): Promise<void> {
+  await withPairedDeviceRecords(baseDir, (pairedByDeviceId) => {
+    const device = pairedByDeviceId[deviceId];
+    if (!device) {
+      throw new Error(`expected paired device ${deviceId}`);
+    }
+    delete device.approvedVia;
+    return { value: undefined, persist: true };
+  });
 }
 
 // Ages every just-approved record past the recent-approval grace window.
@@ -29,6 +61,7 @@ async function pairDevice(params: {
   clientId?: string;
   clientMode?: string;
   displayName?: string;
+  platform?: string;
   roles?: string[];
 }) {
   const request = await requestDevicePairing(
@@ -38,6 +71,7 @@ async function pairDevice(params: {
       clientId: params.clientId ?? "cli",
       clientMode: params.clientMode ?? "cli",
       displayName: params.displayName,
+      platform: params.platform,
       role: params.roles?.[0] ?? "operator",
       roles: params.roles ?? ["operator"],
       scopes: [],
@@ -60,9 +94,7 @@ describe("device pairing approval provenance", () => {
     await suiteRootTracker.setup();
   });
 
-  afterAll(async () => {
-    await suiteRootTracker.cleanup();
-  });
+  afterAll(cleanupSuite);
 
   test("records silent, owner, and bootstrap approval kinds", async () => {
     const baseDir = await makeBaseDir();
@@ -85,6 +117,7 @@ describe("device pairing approval provenance", () => {
     const bootstrapApproved = await approveBootstrapDevicePairing(
       bootstrapRequest.request.requestId,
       { roles: ["node"], scopes: [] },
+      {},
       baseDir,
     );
     expect(bootstrapApproved?.status === "approved" && bootstrapApproved.device.approvedVia).toBe(
@@ -106,13 +139,7 @@ describe("device pairing approval provenance", () => {
   test("pre-provenance records stay unknown across a later silent re-approve", async () => {
     const baseDir = await makeBaseDir();
     const legacy = await pairDevice({ baseDir, deviceId: "device-legacy", approvedVia: "silent" });
-    // Simulate a record approved before provenance existed.
-    const { writeJson } = await import("./json-files.js");
-    const path = await import("node:path");
-    const { approvedVia: _approvedVia, ...legacyShape } = legacy;
-    await writeJson(path.join(baseDir, "devices", "paired.json"), {
-      [legacy.deviceId]: legacyShape,
-    });
+    await stripApprovalProvenance(baseDir, legacy.deviceId);
 
     const repaired = await pairDevice({
       baseDir,
@@ -128,9 +155,7 @@ describe("pruneSupersededSilentPairedDevices", () => {
     await suiteRootTracker.setup();
   });
 
-  afterAll(async () => {
-    await suiteRootTracker.cleanup();
-  });
+  afterAll(cleanupSuite);
 
   test("removes stale silent siblings from the same client cluster only", async () => {
     const baseDir = await makeBaseDir();
@@ -158,6 +183,72 @@ describe("pruneSupersededSilentPairedDevices", () => {
     expect(removed[0]?.roles).toEqual(["operator"]);
     const remaining = (await listDevicePairing(baseDir)).paired.map((device) => device.deviceId);
     expect(remaining.toSorted()).toEqual(["anchor", "cidr-kept", "other-cluster", "owner-kept"]);
+  });
+
+  const persistentUiClients = [
+    ["openclaw-control-ui", "OpenClaw Web UI"],
+    ["webchat-ui", "OpenClaw Web UI"],
+    ["openclaw-browser-copilot", "OpenClaw Web UI"],
+    ["openclaw-macos", "Shared workstation"],
+    ["openclaw-linux", undefined],
+  ] as const;
+  test.each(persistentUiClients)(
+    "keeps distinct %s identities that share client metadata",
+    async (clientId, displayName) => {
+      const baseDir = await makeBaseDir();
+      const metadata = {
+        baseDir,
+        approvedVia: "silent",
+        clientId,
+        clientMode: "ui",
+        displayName,
+      } as const;
+      await pairDevice({ ...metadata, deviceId: "profile-a" });
+      const anchor = await pairDevice({ ...metadata, deviceId: "profile-b" });
+
+      const removed = await pruneSupersededSilentPairedDevices({
+        deviceId: anchor.deviceId,
+        baseDir,
+        nowMs: agedNowMs(),
+      });
+
+      const remaining = (await listDevicePairing(baseDir)).paired.map((device) => device.deviceId);
+      expect(remaining.toSorted()).toEqual(["profile-a", "profile-b"]);
+      expect(removed).toEqual([]);
+    },
+  );
+
+  // The anchor carries the mixed-case id so the exclusion must normalize the
+  // stored clientId before the early return; without normalization the anchor
+  // would cluster with the canonical-id sibling and prune it.
+  test("keeps browser profiles when the anchor clientId differs only in case", async () => {
+    const baseDir = await makeBaseDir();
+    await pairDevice({
+      baseDir,
+      deviceId: "profile-a",
+      approvedVia: "silent",
+      clientId: "openclaw-control-ui",
+      clientMode: "ui",
+      displayName: "OpenClaw Web UI",
+    });
+    const anchor = await pairDevice({
+      baseDir,
+      deviceId: "profile-b",
+      approvedVia: "silent",
+      clientId: "OpenClaw-Control-UI",
+      clientMode: "ui",
+      displayName: "OpenClaw Web UI",
+    });
+
+    const removed = await pruneSupersededSilentPairedDevices({
+      deviceId: anchor.deviceId,
+      baseDir,
+      nowMs: agedNowMs(),
+    });
+
+    expect(removed).toEqual([]);
+    const remaining = (await listDevicePairing(baseDir)).paired.map((device) => device.deviceId);
+    expect(remaining.toSorted()).toEqual(["profile-a", "profile-b"]);
   });
 
   test("trusted-cidr approvals never anchor a prune", async () => {
@@ -227,6 +318,7 @@ describe("pruneSupersededSilentPairedDevices", () => {
       deviceId: anchor.deviceId,
       baseDir,
       nowMs: agedNowMs(),
+      protectedDeviceIds: ["live"],
       isDeviceConnected: (deviceId) => deviceId === "live",
     });
 
@@ -234,6 +326,29 @@ describe("pruneSupersededSilentPairedDevices", () => {
     const list = await listDevicePairing(baseDir);
     expect(list.paired.map((device) => device.deviceId).toSorted()).toEqual(["anchor", "live"]);
     expect(list.pending).toHaveLength(0);
+  });
+
+  test("keeps the prune batch when a candidate connects after the snapshot", async () => {
+    const baseDir = await makeBaseDir();
+    await pairDevice({ baseDir, deviceId: "stale", approvedVia: "silent" });
+    await pairDevice({ baseDir, deviceId: "live", approvedVia: "silent" });
+    const anchor = await pairDevice({ baseDir, deviceId: "anchor", approvedVia: "silent" });
+
+    const removed = await pruneSupersededSilentPairedDevices({
+      deviceId: anchor.deviceId,
+      baseDir,
+      nowMs: agedNowMs(),
+      protectedDeviceIds: [],
+      isDeviceConnected: (deviceId) => deviceId === "live",
+    });
+
+    expect(removed).toEqual([]);
+    const list = await listDevicePairing(baseDir);
+    expect(list.paired.map((device) => device.deviceId).toSorted()).toEqual([
+      "anchor",
+      "live",
+      "stale",
+    ]);
   });
 
   test("does not prune when the anchor was not silent-approved", async () => {
@@ -254,13 +369,7 @@ describe("pruneSupersededSilentPairedDevices", () => {
   test("leaves legacy records without approval provenance untouched", async () => {
     const baseDir = await makeBaseDir();
     const legacy = await pairDevice({ baseDir, deviceId: "legacy", approvedVia: "silent" });
-    // Simulate a pre-provenance record by re-writing it without approvedVia.
-    const { writeJson } = await import("./json-files.js");
-    const path = await import("node:path");
-    const { approvedVia: _approvedVia, ...legacyShape } = legacy;
-    await writeJson(path.join(baseDir, "devices", "paired.json"), {
-      [legacy.deviceId]: legacyShape,
-    });
+    await stripApprovalProvenance(baseDir, legacy.deviceId);
     const anchor = await pairDevice({ baseDir, deviceId: "anchor", approvedVia: "silent" });
 
     const removed = await pruneSupersededSilentPairedDevices({
@@ -271,5 +380,30 @@ describe("pruneSupersededSilentPairedDevices", () => {
 
     expect(removed).toEqual([]);
     expect(await getPairedDevice("legacy", baseDir)).not.toBeNull();
+  });
+
+  test("invalidates the card renderer cache after pruning the last renderer", async () => {
+    const baseDir = await makeBaseDir();
+    await pairDevice({
+      baseDir,
+      deviceId: "stale-renderer",
+      approvedVia: "silent",
+      platform: "ios",
+    });
+    const anchor = await pairDevice({
+      baseDir,
+      deviceId: "anchor",
+      approvedVia: "silent",
+      platform: "linux",
+    });
+    await expect(hasPairedCardRenderer(baseDir)).resolves.toBe(true);
+
+    await pruneSupersededSilentPairedDevices({
+      deviceId: anchor.deviceId,
+      baseDir,
+      nowMs: agedNowMs(),
+    });
+
+    await expect(hasPairedCardRenderer(baseDir)).resolves.toBe(false);
   });
 });

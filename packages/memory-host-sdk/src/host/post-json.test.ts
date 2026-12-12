@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { postJson } from "./post-json.js";
 import { withRemoteHttpResponse } from "./remote-http.js";
+import { expectPendingResponseAbort } from "./response-snippet.test-harness.js";
 
 vi.mock("./remote-http.js", () => ({
   withRemoteHttpResponse: vi.fn(),
@@ -35,30 +36,15 @@ function streamingTextResponse(params: {
   return new Response(stream, { status: params.status, headers: params.headers });
 }
 
-function stallingSuccessResponse(onCancel: () => void): Response {
-  const reader = {
-    read: () => new Promise<ReadableStreamReadResult<Uint8Array>>(() => {}),
-    cancel: async () => {
-      onCancel();
-    },
-    releaseLock: () => undefined,
-  } as ReadableStreamDefaultReader<Uint8Array>;
-
-  return {
-    body: { getReader: () => reader },
-    headers: new Headers(),
-    ok: true,
-    status: 200,
-  } as Response;
-}
-
 describe("postJson", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("parses JSON payload on successful response", async () => {
+  it("forwards the abort signal and parses JSON on success", async () => {
+    const controller = new AbortController();
     remoteHttpMock.mockImplementationOnce(async (params) => {
+      expect(params.signal).toBe(controller.signal);
       return await params.onResponse(jsonResponse({ data: [{ embedding: [1, 2] }] }));
     });
 
@@ -66,6 +52,7 @@ describe("postJson", () => {
       url: "https://memory.example/v1/post",
       headers: { Authorization: "Bearer test" },
       body: { input: ["x"] },
+      signal: controller.signal,
       errorPrefix: "post failed",
       parse: (payload) => payload,
     });
@@ -73,74 +60,52 @@ describe("postJson", () => {
     expect(result).toEqual({ data: [{ embedding: [1, 2] }] });
   });
 
-  it("forwards abort signals to the remote HTTP request", async () => {
-    const controller = new AbortController();
-    remoteHttpMock.mockImplementationOnce(async (params) => {
-      expect(params.signal).toBe(controller.signal);
-      return await params.onResponse(jsonResponse({ ok: true }));
-    });
+  it.for([200, 429])("aborts response body reads for HTTP %s", (status, { signal }) =>
+    expectPendingResponseAbort({
+      status,
+      reason: new Error("body aborted"),
+      notStartedMessage: "POST JSON read did not start",
+      testSignal: signal,
+      start: (response, callerSignal) => {
+        remoteHttpMock.mockImplementationOnce(async (params) => {
+          return await params.onResponse(response);
+        });
+        return postJson({
+          url: "https://memory.example/v1/post",
+          headers: {},
+          body: {},
+          signal: callerSignal,
+          errorPrefix: "post failed",
+          parse: () => ({}),
+        });
+      },
+    }),
+  );
 
-    await postJson({
-      url: "https://memory.example/v1/post",
-      headers: {},
-      body: {},
-      signal: controller.signal,
-      errorPrefix: "post failed",
-      parse: (payload) => payload,
-    });
-  });
-
-  it("applies abort signals while reading successful response bodies", async () => {
-    let canceled = false;
-    const controller = new AbortController();
+  it("preserves HTTP cooldown and structured quota metadata", async () => {
     remoteHttpMock.mockImplementationOnce(async (params) => {
       return await params.onResponse(
-        stallingSuccessResponse(() => {
-          canceled = true;
-        }),
+        new Response(
+          JSON.stringify({ error: { code: "insufficient_quota", message: "Quota exhausted" } }),
+          { status: 429, headers: { "Retry-After": "18" } },
+        ),
       );
     });
 
-    const read = postJson({
-      url: "https://memory.example/v1/post",
-      headers: {},
-      body: {},
-      signal: controller.signal,
-      errorPrefix: "post failed",
-      parse: () => ({}),
-    });
-
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0);
-    });
-    controller.abort(new Error("body aborted"));
-
-    await expect(read).rejects.toThrow("body aborted");
-    expect(canceled).toBe(true);
-  });
-
-  it("attaches status to thrown error when requested", async () => {
-    remoteHttpMock.mockImplementationOnce(async (params) => {
-      return await params.onResponse(textResponse("bad gateway", 502));
-    });
-
-    let error: unknown;
-    try {
-      await postJson({
+    await expect(
+      postJson({
         url: "https://memory.example/v1/post",
         headers: {},
         body: {},
         errorPrefix: "post failed",
-        attachStatus: true,
         parse: () => ({}),
-      });
-    } catch (caught) {
-      error = caught;
-    }
-
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toBe("post failed: 502 bad gateway");
-    expect((error as { status?: unknown }).status).toBe(502);
+      }),
+    ).rejects.toMatchObject({
+      status: 429,
+      statusCode: 429,
+      errorCode: "insufficient_quota",
+      retryAfterMs: 18_000,
+    });
   });
 
   it("bounds non-ok response bodies before formatting the error", async () => {
@@ -165,7 +130,7 @@ describe("postJson", () => {
         errorPrefix: "post failed",
         parse: () => ({}),
       }),
-    ).rejects.toThrow(`post failed: 502 ${"x".repeat(1_000)}... [truncated]`);
+    ).rejects.toMatchObject({ status: 502, errorBody: `${"x".repeat(499)}…` });
     expect(canceled).toBe(true);
   });
 
@@ -192,7 +157,7 @@ describe("postJson", () => {
         streamingTextResponse({
           body: "{}",
           status: 200,
-          headers: { "content-length": "32" },
+          headers: { "content-length": "00032" },
           onCancel: () => {
             canceled = true;
           },
@@ -211,6 +176,28 @@ describe("postJson", () => {
       }),
     ).rejects.toThrow("post failed: response body too large: 32 bytes (limit: 8 bytes)");
     expect(canceled).toBe(true);
+  });
+
+  it("accepts leading-zero content-length values on successful JSON responses", async () => {
+    remoteHttpMock.mockImplementationOnce(async (params) => {
+      return await params.onResponse(
+        new Response("{}", {
+          status: 200,
+          headers: { "content-length": "0002" },
+        }),
+      );
+    });
+
+    const result = await postJson({
+      url: "https://memory.example/v1/post",
+      headers: {},
+      body: {},
+      errorPrefix: "post failed",
+      maxResponseBytes: 8,
+      parse: (payload) => payload,
+    });
+
+    expect(result).toEqual({});
   });
 
   it("cancels successful JSON responses that exceed the streaming byte cap", async () => {

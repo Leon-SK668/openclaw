@@ -1,184 +1,133 @@
-import type { RouteLoaderOptions } from "@openclaw/uirouter";
-import { describe, expect, it, vi } from "vitest";
+// @vitest-environment node
+import type { PageDefinition, RouteLoaderOptions } from "@openclaw/uirouter";
+import { expect, it, vi } from "vitest";
+import { createDeferred as deferred } from "../../../test/helpers/promise.js";
 import type { GatewayBrowserClient } from "../api/gateway.ts";
 import type { ApplicationContext, ApplicationGatewaySnapshot } from "../app/context.ts";
-import type { AgentsRouteData } from "./agents/agents-page.ts";
-import { page as agentsPage } from "./agents/route.ts";
-import type { DreamsRouteData } from "./dreams/dreams-page.ts";
-import { page as dreamsPage } from "./dreams/route.ts";
-import type { NodesRouteData } from "./nodes/nodes-page.ts";
-import { page as nodesPage } from "./nodes/route.ts";
-import { page as sessionsPage } from "./sessions/route.ts";
-import type { SessionsRouteData } from "./sessions/sessions-page.ts";
-import { page as skillsPage } from "./skills/route.ts";
-import type { SkillsRouteData } from "./skills/skills-page.ts";
-import { page as usagePage } from "./usage/route.ts";
-import type { UsageRouteData } from "./usage/usage-page.ts";
+import { createApplicationGatewaySnapshot } from "../test-helpers/application-context-fixtures.ts";
+import { createRouteLoaderOptions } from "../test-helpers/route-loader-options.ts";
+import { page as devicesPage } from "./devices/route.ts";
+import { page as modelProvidersPage } from "./model-providers/route.ts";
+import { pages as skillPages } from "./skills/route.ts";
+import type { SkillsRouteData } from "./skills/view-types.ts";
+import { page as usagePage } from "./usage/route.tsx";
 
-type RouteWithLoader = {
-  loader?: (context: ApplicationContext, options: RouteLoaderOptions) => unknown;
+const selection = (id: string | null, intentRevision = 0) => ({
+  state: { selectedId: id, scopeId: id },
+  intentRevision,
+});
+type RouteContext = {
+  agents?: { state?: { agentsList: null; agentsError?: null }; ensureList: () => Promise<unknown> };
+  agentSelection?: ReturnType<typeof selection>;
+  settingsAgentSelection?: ReturnType<typeof selection>;
 };
 
-const loaderOptions: RouteLoaderOptions = {
-  signal: new AbortController().signal,
-  shouldRun: () => true,
-  revalidating: false,
-  location: { pathname: "/", search: "", hash: "" },
-  deps: "",
-  cause: "preload",
-};
+const loaderOptions: RouteLoaderOptions = createRouteLoaderOptions(
+  { pathname: "/", search: "", hash: "" },
+  "",
+  "preload",
+);
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
-function snapshot(
-  client: GatewayBrowserClient | null,
-  connected: boolean,
-): ApplicationGatewaySnapshot {
-  return {
-    client,
-    connected,
-    reconnecting: !connected,
-    hello: null,
-    assistantAgentId: null,
+function provenance(request: () => Promise<unknown> = vi.fn(async () => ({})), connected = true) {
+  const client = { request } as unknown as GatewayBrowserClient;
+  const original: ApplicationGatewaySnapshot = createApplicationGatewaySnapshot({
+    client: connected ? client : null,
+    phase: connected ? "connected" : "reconnecting",
     sessionKey: "main",
-    lastError: null,
-    lastErrorCode: null,
-  };
-}
-
-function mutableGateway(initialSnapshot: ApplicationGatewaySnapshot) {
-  let current = initialSnapshot;
+  });
+  let current = original;
   const gateway = {
     get snapshot() {
       return current;
     },
   } as unknown as ApplicationContext["gateway"];
   return {
-    gateway,
-    replaceSnapshot(next: ApplicationGatewaySnapshot) {
-      current = next;
+    client,
+    replace(nextClient = client, nextConnected = false) {
+      current = {
+        ...original,
+        client: nextClient,
+        phase: nextConnected ? "connected" : "reconnecting",
+      };
+    },
+    async load<T extends Pick<SkillsRouteData, "gateway" | "gatewaySnapshot">>(
+      route: Pick<PageDefinition<string, ApplicationContext, unknown, T>, "loader">,
+      overrides: RouteContext = {},
+      options = loaderOptions,
+    ): Promise<T> {
+      if (!route.loader) {
+        throw new Error("route has no loader");
+      }
+      const data = (await route.loader(
+        { gateway, ...overrides } as unknown as ApplicationContext,
+        options,
+      )) as T;
+      expect(data.gateway).toBe(gateway);
+      expect(data.gatewaySnapshot).toBe(original);
+      return data;
     },
   };
 }
 
-async function loadRoute<T>(route: RouteWithLoader, context: ApplicationContext): Promise<T> {
-  if (!route.loader) {
-    throw new Error("route has no loader");
-  }
-  return (await route.loader(context, loaderOptions)) as T;
-}
-
-describe("route preload gateway provenance", () => {
-  it("records the exact gateway source and snapshot for synchronous route state", async () => {
-    const agentsGateway = mutableGateway(snapshot(null, false));
-    const agentsData = await loadRoute<AgentsRouteData>(agentsPage, {
-      gateway: agentsGateway.gateway,
-      agents: { state: { agentsList: null, agentsError: null } },
-    } as unknown as ApplicationContext);
-    expect(agentsData.gateway).toBe(agentsGateway.gateway);
-    expect(agentsData.gatewaySnapshot).toBe(agentsGateway.gateway.snapshot);
-
-    const nodesGateway = mutableGateway(snapshot(null, false));
-    const nodesData = await loadRoute<NodesRouteData>(nodesPage, {
-      gateway: nodesGateway.gateway,
-    } as unknown as ApplicationContext);
-    expect(nodesData.gateway).toBe(nodesGateway.gateway);
-    expect(nodesData.gatewaySnapshot).toBe(nodesGateway.gateway.snapshot);
-  });
-
-  it("keeps sessions provenance from before its async preload", async () => {
-    const client = {} as GatewayBrowserClient;
-    const originalSnapshot = snapshot(client, true);
-    const mutable = mutableGateway(originalSnapshot);
-    const gateway = mutable.gateway;
-    const list = deferred<null>();
-    const request = loadRoute<SessionsRouteData>(sessionsPage, {
-      gateway,
-      sessions: { list: vi.fn(() => list.promise) },
-      runtimeConfig: { ensureLoaded: vi.fn(async () => undefined) },
-    } as unknown as ApplicationContext);
-
-    mutable.replaceSnapshot(snapshot(client, false));
-    list.resolve(null);
-    const data = await request;
-
-    expect(data.gateway).toBe(gateway);
-    expect(data.gatewaySnapshot).toBe(originalSnapshot);
-  });
-
-  it("keeps usage provenance from before its async preload", async () => {
-    const client = {
-      request: vi.fn(async () => ({})),
-    } as unknown as GatewayBrowserClient;
-    const originalSnapshot = snapshot(client, true);
-    const mutable = mutableGateway(originalSnapshot);
-    const gateway = mutable.gateway;
-    const request = loadRoute<UsageRouteData>(usagePage, {
-      gateway,
-    } as unknown as ApplicationContext);
-
-    mutable.replaceSnapshot(snapshot(client, false));
-    const data = await request;
-
-    expect(data.gateway).toBe(gateway);
-    expect(data.gatewaySnapshot).toBe(originalSnapshot);
-  });
-
-  it("keeps skills provenance from before its async preload", async () => {
-    const client = {
-      request: vi.fn(async () => ({ skills: [] })),
-    } as unknown as GatewayBrowserClient;
-    const originalSnapshot = snapshot(client, true);
-    const mutable = mutableGateway(originalSnapshot);
-    const gateway = mutable.gateway;
-    const agentsReady = deferred<null>();
-    const agents = {
-      ensureList: vi.fn(() => agentsReady.promise),
-    } as unknown as ApplicationContext["agents"];
-    const request = loadRoute<SkillsRouteData>(skillsPage, {
-      gateway,
-      agents,
-    } as unknown as ApplicationContext);
-
-    mutable.replaceSnapshot(snapshot(client, false));
-    agentsReady.resolve(null);
-    const data = await request;
-
-    expect(data.gateway).toBe(gateway);
-    expect(data.gatewaySnapshot).toBe(originalSnapshot);
-    expect(data.agents).toBe(agents);
-  });
-
-  it("keeps dreams provenance from before capability warmup", async () => {
-    const client = {} as GatewayBrowserClient;
-    const originalSnapshot = snapshot(client, false);
-    const mutable = mutableGateway(originalSnapshot);
-    const gateway = mutable.gateway;
-    const configReady = deferred<void>();
-    const request = loadRoute<DreamsRouteData>(dreamsPage, {
-      gateway,
-      agents: {
-        state: { agentsList: null },
-        ensureList: vi.fn(async () => null),
-      },
-      runtimeConfig: {
-        state: { configSnapshot: null },
-        ensureLoaded: vi.fn(() => configReady.promise),
-      },
-    } as unknown as ApplicationContext);
-
-    mutable.replaceSnapshot(snapshot(client, true));
-    configReady.resolve();
-    const data = await request;
-
-    expect(data.gateway).toBe(gateway);
-    expect(data.gatewaySnapshot).toBe(originalSnapshot);
-    expect(data.state.connected).toBe(false);
-  });
+it("records the exact gateway source and snapshot for synchronous route state", async () => {
+  const source = provenance(undefined, false);
+  await source.load(devicesPage);
 });
+
+it("keeps usage provenance from before its async preload", async () => {
+  const source = provenance();
+  const request = source.load(usagePage, { agentSelection: selection(null) });
+  source.replace();
+  await request;
+});
+
+it("keeps model providers provenance from before its lazy module load", async () => {
+  const originalRequest = vi.fn(async () => ({}));
+  const replacementRequest = vi.fn(async () => ({}));
+  const source = provenance(originalRequest);
+  const request = source.load(modelProvidersPage, {
+    settingsAgentSelection: selection("main"),
+  });
+
+  source.replace(provenance(replacementRequest).client, true);
+  const data = await request;
+
+  expect(data.client).toBeNull();
+  expect(originalRequest).not.toHaveBeenCalled();
+  expect(replacementRequest).not.toHaveBeenCalled();
+});
+
+it.each(["replaced", "metadata", "cancelled"])(
+  "keeps skills provenance when %s",
+  async (change) => {
+    const requestMethod = vi.fn(async () => ({ skills: [] }));
+    const source = provenance(requestMethod);
+    const agentsList = {
+      defaultId: "main",
+      agents: [{ id: "main" }, { id: "research" }],
+    };
+    const agentsReady = deferred<typeof agentsList>();
+    const agents = { ensureList: vi.fn(() => agentsReady.promise) };
+    const selected = selection("research", 7);
+    const request = source.load(
+      skillPages[0],
+      { agents, agentSelection: selected },
+      { ...loaderOptions, shouldRun: () => change !== "cancelled" },
+    );
+
+    source.replace(undefined, change !== "replaced");
+    if (change === "replaced") {
+      selected.intentRevision += 1;
+    }
+    agentsReady.resolve(agentsList);
+    const data = await request;
+
+    if (change === "metadata") {
+      expect(requestMethod).toHaveBeenCalledWith("skills.status", { agentId: "research" });
+    } else {
+      expect(requestMethod).not.toHaveBeenCalled();
+    }
+    expect(data).toMatchObject({ selectedAgentId: "research", selectionIntentRevision: 7 });
+    expect(data.agents).toBe(agents);
+  },
+);

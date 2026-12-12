@@ -1,46 +1,42 @@
-/**
- * Browser tab selection operations for default tab choice, focus, and close.
- */
-import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { formatErrorMessage } from "../infra/errors.js";
-import type { SsrFPolicy } from "../infra/net/ssrf.js";
+import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
+import { formatErrorMessage, type SsrFPolicy } from "openclaw/plugin-sdk/security-runtime";
+import { assertChromeMcpCdpTransportAllowed } from "./cdp-reachability-policy.js";
+import { isOperatorOnlyBrowserPageUrl } from "./cdp-target-filter.js";
 import { fetchOk, normalizeCdpHttpBaseForJsonEndpoints } from "./cdp.helpers.js";
 import { appendCdpPath } from "./cdp.js";
 import { getChromeMcpModule } from "./chrome-mcp.runtime.js";
 import type { ResolvedBrowserProfile } from "./config.js";
-import { BrowserTabNotFoundError, BrowserTargetAmbiguousError } from "./errors.js";
+import { BrowserError, BrowserTabNotFoundError } from "./errors.js";
 import { getBrowserProfileCapabilities } from "./profile-capabilities.js";
-import type { PwAiModule } from "./pw-ai-module.js";
 import { getPwAiModule } from "./pw-ai-module.js";
+import { noteBrowserPageAccess } from "./request-scope.js";
 import {
+  CLOSE_TAB_VERIFY_POLL_MS,
+  CLOSE_TAB_VERIFY_WINDOW_MS,
   OPEN_TAB_DISCOVERY_POLL_MS,
   OPEN_TAB_DISCOVERY_WINDOW_MS,
 } from "./server-context.constants.js";
+import { getProfileLifecycle } from "./server-context.lifecycle.js";
 import type {
   BrowserTab,
   BrowserOperationOptions,
+  BrowserTabTargetOptions,
   EnsureTabAvailableOptions,
+  ProfileContext,
   ProfileRuntimeState,
 } from "./server-context.types.js";
-import { resolveTargetIdFromTabs } from "./target-id.js";
+import { dispatchBrowserTabClose } from "./session-tab-store.js";
+import { resolveBrowserTabOrThrow, resolveTargetIdFromTabs } from "./target-id.js";
 
 type SelectionDeps = {
   profile: ResolvedBrowserProfile;
-  getProfileState: () => ProfileRuntimeState;
-  getCdpControlPolicy: () => SsrFPolicy | undefined;
-  ensureBrowserAvailable: (opts?: { headless?: boolean }) => Promise<void>;
+  runtime: ProfileRuntimeState;
+  getCdpControlPolicy: () => SsrFPolicy;
   listTabs: (options?: BrowserOperationOptions) => Promise<BrowserTab[]>;
-  openTab: (url: string) => Promise<BrowserTab>;
+  openTab: (url: string, options?: BrowserOperationOptions) => Promise<BrowserTab>;
 };
 
-type SelectionOps = {
-  ensureTabAvailable: (
-    targetId?: string,
-    options?: EnsureTabAvailableOptions,
-  ) => Promise<BrowserTab>;
-  focusTab: (targetId: string) => Promise<void>;
-  closeTab: (targetId: string) => Promise<void>;
-};
+type SelectionOps = Pick<ProfileContext, "ensureTabAvailable" | "focusTab" | "closeTab">;
 
 function mergeOpenedTabSnapshot(
   tabs: BrowserTab[],
@@ -58,22 +54,18 @@ function mergeOpenedTabSnapshot(
     return tabs;
   }
   const merged = tabs.slice();
-  merged[index] = { ...listedTab, wsUrl: openedTab.wsUrl };
+  merged[index] = {
+    ...listedTab,
+    wsUrl: openedTab.wsUrl,
+    ...(openedTab.wsLookup ? { wsLookup: openedTab.wsLookup } : {}),
+  };
   return merged;
 }
 
-function waitForTabDiscoveryPoll(): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, OPEN_TAB_DISCOVERY_POLL_MS);
-  });
-}
-
-/** Builds tab selection/focus/close operations for one resolved browser profile. */
 export function createProfileSelectionOps({
   profile,
-  getProfileState,
+  runtime,
   getCdpControlPolicy,
-  ensureBrowserAvailable,
   listTabs,
   openTab,
 }: SelectionDeps): SelectionOps {
@@ -85,9 +77,6 @@ export function createProfileSelectionOps({
     options?: EnsureTabAvailableOptions,
   ): Promise<BrowserTab> => {
     options?.signal?.throwIfAborted();
-    await ensureBrowserAvailable();
-    options?.signal?.throwIfAborted();
-    const profileState = getProfileState();
     let lastNonEmptyTabs: BrowserTab[] = [];
     let lastListError: unknown;
     let sawSuccessfulList = false;
@@ -96,6 +85,7 @@ export function createProfileSelectionOps({
     const readTabs = async (): Promise<BrowserTab[]> => {
       try {
         const tabs = await listTabs(options);
+        options?.signal?.throwIfAborted();
         sawSuccessfulList = true;
         if (tabs.length > 0) {
           lastNonEmptyTabs = tabs;
@@ -109,21 +99,24 @@ export function createProfileSelectionOps({
     };
 
     const openWhenConfirmedEmpty = async (tabs: BrowserTab[]): Promise<void> => {
+      if (targetId !== undefined) {
+        return;
+      }
       if (!openedTab && sawSuccessfulList && lastNonEmptyTabs.length === 0 && tabs.length === 0) {
-        openedTab = await openTab("about:blank");
+        noteBrowserPageAccess("startedOrOpened");
+        openedTab = await openTab("about:blank", options);
       }
     };
 
     const candidateTabs = (tabs: BrowserTab[]) =>
       capabilities.supportsPerTabWs ? tabs.filter((tab) => Boolean(tab.wsUrl)) : tabs;
     const canResolveSelection = (tabs: BrowserTab[]) => {
-      const desiredTargetId =
-        targetId ??
-        openedTab?.targetId ??
-        normalizeOptionalString(profileState.lastTargetId) ??
-        undefined;
+      const desiredTargetId = targetId ?? openedTab?.targetId ?? runtime.lastTargetId ?? undefined;
       if (!desiredTargetId) {
         return tabs.length > 0;
+      }
+      if (targetId === undefined) {
+        return tabs.some((tab) => tab.targetId === desiredTargetId);
       }
       const resolved = resolveTargetIdFromTabs(desiredTargetId, tabs);
       return resolved.ok || resolved.reason === "ambiguous";
@@ -132,7 +125,7 @@ export function createProfileSelectionOps({
     const tabs1 = await readTabs();
     await openWhenConfirmedEmpty(tabs1);
 
-    let listedTabs = await readTabs();
+    let listedTabs = capabilities.usesChromeMcp && tabs1.length > 0 ? tabs1 : await readTabs();
     await openWhenConfirmedEmpty(listedTabs);
     let unfilteredTabs = mergeOpenedTabSnapshot(listedTabs, openedTab);
     let candidates = candidateTabs(unfilteredTabs);
@@ -146,9 +139,9 @@ export function createProfileSelectionOps({
         canResolveSelection(unfilteredTabs) ||
         preservedCanResolveSelection())
     ) {
-      const deadline = Date.now() + OPEN_TAB_DISCOVERY_WINDOW_MS;
-      while (Date.now() < deadline) {
-        await waitForTabDiscoveryPoll();
+      const deadline = performance.now() + OPEN_TAB_DISCOVERY_WINDOW_MS;
+      while (performance.now() < deadline) {
+        await sleepWithAbort(OPEN_TAB_DISCOVERY_POLL_MS, options?.signal);
         listedTabs = await readTabs();
         await openWhenConfirmedEmpty(listedTabs);
         unfilteredTabs = mergeOpenedTabSnapshot(listedTabs, openedTab);
@@ -177,119 +170,145 @@ export function createProfileSelectionOps({
         : new Error(formatErrorMessage(lastListError));
     }
 
-    const resolveById = (raw: string) => {
-      const resolved = resolveTargetIdFromTabs(raw, candidates);
-      if (!resolved.ok) {
-        if (resolved.reason === "ambiguous") {
-          return "AMBIGUOUS" as const;
-        }
-        return null;
-      }
-      return candidates.find((t) => t.targetId === resolved.targetId) ?? null;
-    };
+    const stickyTargetId = runtime.lastTargetId ?? undefined;
+    // Sticky selection is an identity promise: a missing target requires a fresh
+    // explicit choice. Without one, prefer page tabs over background targets.
+    const chosen = targetId
+      ? resolveBrowserTabOrThrow(targetId, candidates)
+      : stickyTargetId
+        ? candidates.find((tab) => tab.targetId === stickyTargetId)
+        : (candidates.find((tab) => (tab.type ?? "page") === "page") ?? candidates.at(0));
 
-    const pickDefault = () => {
-      const last = normalizeOptionalString(profileState.lastTargetId) ?? "";
-      const lastResolved = last ? resolveById(last) : null;
-      if (lastResolved && lastResolved !== "AMBIGUOUS") {
-        return lastResolved;
-      }
-      // Prefer a real page tab first (avoid service workers/background targets).
-      const page = candidates.find((t) => (t.type ?? "page") === "page");
-      return page ?? candidates.at(0) ?? null;
-    };
-
-    const chosen = targetId ? resolveById(targetId) : pickDefault();
-
-    if (chosen === "AMBIGUOUS") {
-      throw new BrowserTargetAmbiguousError();
-    }
     if (!chosen) {
-      throw new BrowserTabNotFoundError(targetId ? { input: targetId } : undefined);
+      throw new BrowserTabNotFoundError({ input: targetId ?? stickyTargetId });
     }
-    profileState.lastTargetId = chosen.targetId;
+    // Operator-only pages never become the implicit tab for agent calls without a targetId.
+    if (
+      !isOperatorOnlyBrowserPageUrl(chosen.url) &&
+      !(options?.preserveWarmup && getProfileLifecycle(runtime).addressWarmupOnly)
+    ) {
+      runtime.lastTargetId = chosen.targetId;
+    }
     return chosen;
   };
 
-  const resolveTargetIdOrThrow = async (targetId: string): Promise<string> => {
-    const tabs = await listTabs();
-    const resolved = resolveTargetIdFromTabs(targetId, tabs);
-    if (!resolved.ok) {
-      if (resolved.reason === "ambiguous") {
-        throw new BrowserTargetAmbiguousError();
-      }
-      throw new BrowserTabNotFoundError({ input: targetId });
-    }
-    return resolved.targetId;
+  const resolveTabOrThrow = async (targetId: string, options?: BrowserTabTargetOptions) => {
+    const tabs = await listTabs(options);
+    return resolveBrowserTabOrThrow(targetId, tabs, options?.exactTargetId);
   };
 
-  const focusTab = async (targetId: string): Promise<void> => {
-    const resolvedTargetId = await resolveTargetIdOrThrow(targetId);
-
-    if (capabilities.usesChromeMcp) {
-      const { focusChromeMcpTab } = await getChromeMcpModule();
-      await focusChromeMcpTab(profile.name, resolvedTargetId, profile);
-      const profileState = getProfileState();
-      profileState.lastTargetId = resolvedTargetId;
-      return;
-    }
-
-    if (capabilities.usesPersistentPlaywright) {
-      const mod = await getPwAiModule({ mode: "strict" });
-      const focusPageByTargetIdViaPlaywright = (mod as Partial<PwAiModule> | null)
-        ?.focusPageByTargetIdViaPlaywright;
-      if (typeof focusPageByTargetIdViaPlaywright === "function") {
-        await focusPageByTargetIdViaPlaywright({
-          cdpUrl: profile.cdpUrl,
-          targetId: resolvedTargetId,
-          ssrfPolicy: getCdpControlPolicy(),
-        });
-        const profileState = getProfileState();
-        profileState.lastTargetId = resolvedTargetId;
+  // /json/close answers 200 "Target is closing" once Chrome has requested the close,
+  // not once the page is gone, so confirm the target left the list before reporting success.
+  const assertTabClosed = async (
+    targetId: string,
+    options?: BrowserTabTargetOptions,
+  ): Promise<void> => {
+    const deadline = performance.now() + CLOSE_TAB_VERIFY_WINDOW_MS;
+    for (;;) {
+      let stillOpen: boolean;
+      try {
+        stillOpen = (await listTabs(options)).some((tab) => tab.targetId === targetId);
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        // A failed listing (timeout, 429, policy) proves nothing about the tab. Accepted edge:
+        // a browser that exited with its last tab also lands here and reports this error.
+        throw new BrowserError(
+          `Close was requested but tab ${targetId} may still be open: ` +
+            `the tab list could not be read (${formatErrorMessage(error)}). ` +
+            "Confirm the tab's state in the browser, or ask the user to, before closing again.",
+          500,
+          { cause: error },
+        );
+      }
+      if (!stillOpen) {
         return;
       }
+      if (performance.now() >= deadline) {
+        throw new BrowserError(
+          `Browser did not close tab ${targetId}: it is still open after the close request. ` +
+            "A page prompt such as a beforeunload dialog may be blocking it; resolve the prompt " +
+            "in the browser (or ask the user to), then retry close.",
+        );
+      }
+      await sleepWithAbort(CLOSE_TAB_VERIFY_POLL_MS, options?.signal);
     }
-
-    await fetchOk(
-      appendCdpPath(cdpHttpBase, `/json/activate/${resolvedTargetId}`),
-      undefined,
-      undefined,
-      getCdpControlPolicy(),
-    );
-    const profileState = getProfileState();
-    profileState.lastTargetId = resolvedTargetId;
   };
 
-  const closeTab = async (targetId: string): Promise<void> => {
-    const resolvedTargetId = await resolveTargetIdOrThrow(targetId);
-
+  const prepareTabOperation = async (
+    action: "focus" | "close",
+    resolvedTargetId: string,
+    options?: BrowserTabTargetOptions,
+  ): Promise<() => Promise<void>> => {
     if (capabilities.usesChromeMcp) {
-      const { closeChromeMcpTab } = await getChromeMcpModule();
-      await closeChromeMcpTab(profile.name, resolvedTargetId, profile);
-      return;
+      assertChromeMcpCdpTransportAllowed(profile, getCdpControlPolicy());
+      const mod = await getChromeMcpModule();
+      const run = action === "focus" ? mod.focusChromeMcpTab : mod.closeChromeMcpTab;
+      return () => run(profile.name, resolvedTargetId, profile, options);
     }
 
-    // For remote profiles, use Playwright's persistent connection to close tabs
-    if (capabilities.usesPersistentPlaywright) {
+    const assertCurrent = action === "focus" ? options?.assertCurrent : undefined;
+    if (capabilities.usesPersistentPlaywright || assertCurrent) {
       const mod = await getPwAiModule({ mode: "strict" });
-      const closePageByTargetIdViaPlaywright = (mod as Partial<PwAiModule> | null)
-        ?.closePageByTargetIdViaPlaywright;
-      if (typeof closePageByTargetIdViaPlaywright === "function") {
-        await closePageByTargetIdViaPlaywright({
-          cdpUrl: profile.cdpUrl,
-          targetId: resolvedTargetId,
-          ssrfPolicy: getCdpControlPolicy(),
-        });
-        return;
+      if (mod) {
+        const run =
+          action === "focus"
+            ? mod.focusPageByTargetIdViaPlaywright
+            : mod.closePageByTargetIdViaPlaywright;
+        return () =>
+          run({
+            cdpUrl: profile.cdpUrl,
+            targetId: resolvedTargetId,
+            cdpPolicy: getCdpControlPolicy(),
+            ...(options?.signal ? { signal: options.signal } : {}),
+            ...(assertCurrent ? { assertCurrent } : {}),
+          });
+      }
+      if (assertCurrent) {
+        throw new Error("Playwright focus is unavailable for this dashboard tab");
       }
     }
 
-    await fetchOk(
-      appendCdpPath(cdpHttpBase, `/json/close/${resolvedTargetId}`),
-      undefined,
-      undefined,
-      getCdpControlPolicy(),
-    );
+    return async () => {
+      await fetchOk(
+        appendCdpPath(
+          cdpHttpBase,
+          `/json/${action === "focus" ? "activate" : "close"}/${resolvedTargetId}`,
+        ),
+        undefined,
+        options?.signal ? { signal: options.signal } : undefined,
+        getCdpControlPolicy(),
+      );
+      if (action === "close") {
+        await assertTabClosed(resolvedTargetId, options);
+      }
+    };
+  };
+
+  const focusTab = async (targetId: string, options?: BrowserTabTargetOptions): Promise<void> => {
+    const tab = await resolveTabOrThrow(targetId, options);
+    const focus = await prepareTabOperation("focus", tab.targetId, options);
+    options?.signal?.throwIfAborted();
+    await focus();
+    if (!isOperatorOnlyBrowserPageUrl(tab.url)) {
+      runtime.lastTargetId = tab.targetId;
+    }
+  };
+
+  const closeTab = async (targetId: string, options?: BrowserTabTargetOptions): Promise<string> => {
+    const resolvedTargetId = (await resolveTabOrThrow(targetId, options)).targetId;
+    const close = await prepareTabOperation("close", resolvedTargetId, options);
+    options?.signal?.throwIfAborted();
+    await dispatchBrowserTabClose(resolvedTargetId, profile.name, () => {
+      options?.signal?.throwIfAborted();
+      return close();
+    });
+
+    if (runtime.lastTargetId === resolvedTargetId) {
+      // Retire only the closed sticky identity; otherwise an unprovable session
+      // handle can block every later targetless action.
+      runtime.lastTargetId = null;
+    }
+    return resolvedTargetId;
   };
 
   return {

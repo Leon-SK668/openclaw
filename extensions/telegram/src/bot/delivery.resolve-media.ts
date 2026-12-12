@@ -1,29 +1,31 @@
-// Telegram plugin module implements delivery.resolve media behavior.
 import path from "node:path";
 import { GrammyError } from "grammy";
 import { root as fsRoot } from "openclaw/plugin-sdk/file-access-runtime";
-import { TelegramBotApiFileTooLargeError } from "../bot-handlers.media.js";
-import type { TelegramTransport } from "../fetch.js";
-import { readTelegramRetryAfterMs } from "../network-errors.js";
-import { cacheSticker, getCachedSticker } from "../sticker-cache.js";
 import {
-  formatErrorMessage,
-  logVerbose,
   MediaFetchError,
-  resolveTelegramApiBase,
   saveMediaBuffer,
   saveRemoteMedia,
+} from "openclaw/plugin-sdk/media-runtime";
+import { logVerbose, sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
+import { formatErrorMessage } from "openclaw/plugin-sdk/ssrf-runtime";
+import { TelegramBotApiFileTooLargeError } from "../bot-handlers.media.js";
+import {
+  resolveTelegramApiBase,
   shouldRetryTelegramTransportFallback,
-  sleepWithAbort,
-} from "./delivery.resolve-media.runtime.js";
-import { resolveTelegramMediaPlaceholder } from "./helpers.js";
-import type { StickerMetadata, TelegramContext } from "./types.js";
+  type TelegramTransport,
+} from "../fetch.js";
+import type { TelegramResolvedMedia } from "../message-cache-persistence.js";
+import { isRetryableTelegramApiError, readTelegramRetryAfterMs } from "../network-errors.js";
+import { cacheSticker, getCachedSticker } from "../sticker-cache.js";
+import { resolveTelegramPrimaryMedia } from "./helpers.js";
+import type { TelegramContext } from "./types.js";
 
 const FILE_TOO_BIG_RE = /file is too big/i;
-const TELEGRAM_GET_FILE_RETRY_DEADLINE_MS = 20 * 60_000;
 const TELEGRAM_GET_FILE_RETRY_ATTEMPTS = 3;
-const GrammyErrorCtor: typeof GrammyError | undefined =
-  typeof GrammyError === "function" ? GrammyError : undefined;
+
+type TelegramMediaContext = Pick<TelegramContext, "getFile" | "me"> & {
+  message: NonNullable<Parameters<typeof resolveTelegramPrimaryMedia>[0]>;
+};
 
 function buildTelegramMediaSsrfPolicy(apiRoot?: string, dangerouslyAllowPrivateNetwork?: boolean) {
   const hostnames = ["api.telegram.org"];
@@ -53,77 +55,56 @@ function buildTelegramMediaSsrfPolicy(apiRoot?: string, dangerouslyAllowPrivateN
   };
 }
 
-/**
- * Returns true if the error is Telegram's "file is too big" error.
- * This happens when trying to download files >20MB via the Bot API.
- * Unlike network errors, this is a permanent error and should not be retried.
- */
 function isFileTooBigError(err: unknown): boolean {
-  if (GrammyErrorCtor && err instanceof GrammyErrorCtor) {
-    return FILE_TOO_BIG_RE.test(err.description);
-  }
-  return FILE_TOO_BIG_RE.test(formatErrorMessage(err));
+  return FILE_TOO_BIG_RE.test(
+    err instanceof GrammyError ? err.description : formatErrorMessage(err),
+  );
 }
 
-/**
- * Returns true if the error is a transient network error that should be retried.
- * Returns false for permanent errors like "file is too big" (400 Bad Request).
- */
 function isRetryableGetFileError(err: unknown): boolean {
-  // Don't retry "file is too big" - it's a permanent 400 error
   if (isFileTooBigError(err)) {
     return false;
   }
-  // Retry all other errors (network issues, timeouts, etc.)
-  return true;
+  if (isRetryableTelegramApiError(err)) {
+    return true;
+  }
+  // Telegram reports pending file availability as a documented getFile 400.
+  return (
+    err instanceof GrammyError &&
+    err.method === "getFile" &&
+    err.error_code === 400 &&
+    /\bfile is temporarily unavailable\b/i.test(err.description)
+  );
 }
 
-interface MediaMetadata {
-  fileRef?:
-    | NonNullable<TelegramContext["message"]["photo"]>[number]
-    | TelegramContext["message"]["video"]
-    | TelegramContext["message"]["video_note"]
-    | TelegramContext["message"]["document"]
-    | TelegramContext["message"]["audio"]
-    | TelegramContext["message"]["voice"];
-  fileName?: string;
-  mimeType?: string;
-}
-
-function resolveMediaMetadata(msg: TelegramContext["message"]): MediaMetadata {
+function resolveMediaMetadata(msg: TelegramMediaContext["message"]) {
   return {
     fileRef:
       msg.photo?.[msg.photo.length - 1] ??
       msg.video ??
       msg.video_note ??
+      msg.animation ??
       msg.document ??
       msg.audio ??
       msg.voice,
     fileName:
+      msg.animation?.file_name ??
       msg.document?.file_name ??
       msg.audio?.file_name ??
-      msg.video?.file_name ??
-      msg.animation?.file_name,
+      msg.video?.file_name,
     mimeType:
       msg.audio?.mime_type ??
       msg.voice?.mime_type ??
       msg.video?.mime_type ??
-      msg.document?.mime_type ??
-      msg.animation?.mime_type,
+      msg.animation?.mime_type ??
+      msg.document?.mime_type,
   };
 }
 
 async function resolveTelegramFileWithRetry(
-  ctx: TelegramContext,
-  abortSignal?: AbortSignal,
+  ctx: Pick<TelegramContext, "getFile">,
+  signal: AbortSignal,
 ): Promise<{ file_path?: string }> {
-  const deadline = new AbortController();
-  const deadlineTimer = setTimeout(
-    () => deadline.abort(new Error("Telegram getFile retry deadline exceeded")),
-    TELEGRAM_GET_FILE_RETRY_DEADLINE_MS,
-  );
-  deadlineTimer.unref?.();
-  const signal = abortSignal ? AbortSignal.any([abortSignal, deadline.signal]) : deadline.signal;
   // grammY ships a compatible AbortSignal runtime with a structurally distinct
   // declaration, so keep the cast at this dependency boundary.
   const getFileSignal = signal as Parameters<TelegramContext["getFile"]>[0];
@@ -149,9 +130,9 @@ async function resolveTelegramFileWithRetry(
     if (isFileTooBigError(err)) {
       throw new TelegramBotApiFileTooLargeError(err);
     }
-    const status = GrammyErrorCtor && err instanceof GrammyErrorCtor ? err.error_code : undefined;
+    const status = err instanceof GrammyError ? err.error_code : undefined;
     // Keep getFile failures on the same typed path as download failures so the
-    // handler can warn the user and durably retry transient spooled updates.
+    // handler delivers the message without the attachment and warns the user.
     throw new MediaFetchError(
       status ? "http_error" : "fetch_failed",
       `Telegram getFile failed after retries: ${formatErrorMessage(err)}`,
@@ -160,38 +141,11 @@ async function resolveTelegramFileWithRetry(
         status,
       },
     );
-  } finally {
-    clearTimeout(deadlineTimer);
   }
 }
 
-function resolveRequiredTelegramTransport(transport?: TelegramTransport): TelegramTransport {
-  if (transport) {
-    return transport;
-  }
-  const resolvedFetch = globalThis.fetch;
-  if (!resolvedFetch) {
-    throw new Error("fetch is not available; set channels.telegram.proxy in config");
-  }
-  return {
-    fetch: resolvedFetch,
-    sourceFetch: resolvedFetch,
-    // Caller-owned transport constructed from the globalThis fetch — it owns
-    // no dispatcher lifecycle of its own, so close() is a no-op.
-    close: async () => {},
-  };
-}
-
-/** Default idle timeout for Telegram media downloads (30 seconds). */
 const TELEGRAM_DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
-
-function usesTrustedTelegramExplicitProxy(transport: TelegramTransport): boolean {
-  return (
-    transport.dispatcherAttempts?.some(
-      (attempt) => attempt.dispatcherPolicy?.mode === "explicit-proxy",
-    ) ?? false
-  );
-}
+const TELEGRAM_DOWNLOAD_RESPONSE_HEADER_TIMEOUT_MS = 120_000;
 
 function resolveTrustedLocalTelegramRoot(
   filePath: string,
@@ -264,261 +218,150 @@ function isTrustedLocalTelegramFileMissing(error: unknown): boolean {
   );
 }
 
-async function downloadAndSaveTelegramFile(params: {
-  filePath: string;
+export async function resolveMedia(params: {
+  ctx: TelegramMediaContext;
+  maxBytes: number;
   token: string;
   transport?: TelegramTransport;
-  maxBytes: number;
-  telegramFileName?: string;
-  mimeType?: string;
   apiRoot?: string;
   trustedLocalFileRoots?: readonly string[];
   dangerouslyAllowPrivateNetwork?: boolean;
-}) {
-  const trustedLocalFile = resolveTrustedLocalTelegramRoot(
-    params.filePath,
-    params.trustedLocalFileRoots,
-  );
-  if (trustedLocalFile) {
-    let localFile;
-    try {
-      const root = await fsRoot(trustedLocalFile.rootDir);
-      localFile = await root.read(trustedLocalFile.relativePath, {
-        maxBytes: params.maxBytes,
-      });
-    } catch (err) {
-      throw new MediaFetchError(
-        "fetch_failed",
-        `Failed to read local Telegram Bot API media from ${params.filePath}: ${formatErrorMessage(err)}`,
-        { cause: err },
-      );
-    }
-    return await saveMediaBuffer(
-      localFile.buffer,
-      params.mimeType,
-      "inbound",
-      params.maxBytes,
-      params.telegramFileName ?? path.basename(localFile.realPath),
-    );
+  /** The caller's owner left (shutdown, lost claim). */
+  abortSignal?: AbortSignal;
+  /** Time left for every fetch in the caller's batch; covers getFile, its retries and the download. */
+  budget: AbortSignal;
+}): Promise<(TelegramResolvedMedia & { path: string; fileName?: string }) | null> {
+  const { ctx, ...downloadOptions } = params;
+  const msg = ctx.message;
+  const sticker = msg.sticker;
+  if (sticker?.is_animated || sticker?.is_video) {
+    logVerbose("telegram: skipping animated/video sticker (only static stickers supported)");
+    return null;
   }
-  const containerRelativePaths = resolveTelegramBotApiContainerRelativePaths(
-    params.filePath,
-    params.token,
-  );
-  for (const rootDir of params.trustedLocalFileRoots ?? []) {
-    for (const relativePath of containerRelativePaths) {
+  const metadata = sticker
+    ? { fileRef: sticker, fileName: undefined, mimeType: undefined }
+    : resolveMediaMetadata(msg);
+  if (!metadata.fileRef?.file_id) {
+    return null;
+  }
+  const signal = params.abortSignal
+    ? AbortSignal.any([params.abortSignal, params.budget])
+    : params.budget;
+  const telegramFileName = metadata.fileName;
+  const mimeType = metadata.mimeType;
+  const saved = await (async (): Promise<Awaited<ReturnType<typeof saveRemoteMedia>>> => {
+    const file = await resolveTelegramFileWithRetry(ctx, signal);
+    if (!file.file_path) {
+      throw new Error(`Telegram getFile returned no file_path${sticker ? " for sticker" : ""}`);
+    }
+    const filePath = file.file_path;
+    const trustedLocalFile = resolveTrustedLocalTelegramRoot(
+      filePath,
+      downloadOptions.trustedLocalFileRoots,
+    );
+    const containerRelativePaths = trustedLocalFile
+      ? []
+      : resolveTelegramBotApiContainerRelativePaths(filePath, downloadOptions.token);
+    const localFiles = trustedLocalFile
+      ? [trustedLocalFile]
+      : (downloadOptions.trustedLocalFileRoots ?? []).flatMap((rootDir) =>
+          containerRelativePaths.map((relativePath) => ({ rootDir, relativePath })),
+        );
+    for (const { rootDir, relativePath } of localFiles) {
       let localFile;
       try {
         const root = await fsRoot(rootDir);
-        localFile = await root.read(relativePath, { maxBytes: params.maxBytes });
+        localFile = await root.read(relativePath, { maxBytes: downloadOptions.maxBytes });
       } catch (err) {
-        if (isTrustedLocalTelegramFileMissing(err)) {
+        if (!trustedLocalFile && isTrustedLocalTelegramFileMissing(err)) {
           continue;
         }
         throw new MediaFetchError(
           "fetch_failed",
-          `Failed to read mapped local Telegram Bot API media: ${formatErrorMessage(err)}`,
+          `Failed to read ${trustedLocalFile ? `local Telegram Bot API media from ${filePath}` : "mapped local Telegram Bot API media"}: ${formatErrorMessage(err)}`,
           { cause: err },
         );
       }
       return await saveMediaBuffer(
         localFile.buffer,
-        params.mimeType,
+        mimeType,
         "inbound",
-        params.maxBytes,
-        params.telegramFileName ?? path.basename(localFile.realPath),
+        downloadOptions.maxBytes,
+        telegramFileName ?? path.basename(localFile.realPath),
       );
     }
-  }
-  if (path.isAbsolute(params.filePath)) {
-    throw new MediaFetchError(
-      "fetch_failed",
-      `Telegram Bot API returned absolute file path ${params.filePath} outside trustedLocalFileRoots`,
-    );
-  }
-  const transport = resolveRequiredTelegramTransport(params.transport);
-  const apiBase = resolveTelegramApiBase(params.apiRoot);
-  const url = `${apiBase}/file/bot${params.token}/${params.filePath}`;
-  return await saveRemoteMedia({
-    url,
-    fetchImpl: transport.sourceFetch,
-    dispatcherAttempts: transport.dispatcherAttempts,
-    trustExplicitProxyDns: usesTrustedTelegramExplicitProxy(transport),
-    shouldRetryFetchError: shouldRetryTelegramTransportFallback,
-    retry: {
-      attempts: 3,
-      minDelayMs: 1000,
-      maxDelayMs: 4000,
-      jitter: 0.2,
-      label: "telegram:media-download",
-      onRetry: ({ attempt, maxAttempts }) =>
-        logVerbose(`telegram: media download retry ${attempt}/${maxAttempts}`),
-    },
-    filePathHint: params.filePath,
-    maxBytes: params.maxBytes,
-    readIdleTimeoutMs: TELEGRAM_DOWNLOAD_IDLE_TIMEOUT_MS,
-    ssrfPolicy: buildTelegramMediaSsrfPolicy(params.apiRoot, params.dangerouslyAllowPrivateNetwork),
-    fallbackContentType: params.mimeType,
-    originalFilename: params.telegramFileName,
-  });
-}
-
-async function resolveStickerMedia(params: {
-  msg: TelegramContext["message"];
-  ctx: TelegramContext;
-  maxBytes: number;
-  token: string;
-  transport?: TelegramTransport;
-  apiRoot?: string;
-  trustedLocalFileRoots?: readonly string[];
-  dangerouslyAllowPrivateNetwork?: boolean;
-  abortSignal?: AbortSignal;
-}): Promise<
-  | {
-      path: string;
-      contentType?: string;
-      placeholder: string;
-      stickerMetadata?: StickerMetadata;
+    if (path.isAbsolute(filePath)) {
+      throw new MediaFetchError(
+        "fetch_failed",
+        `Telegram Bot API returned absolute file path ${filePath} outside trustedLocalFileRoots`,
+      );
     }
-  | null
-  | undefined
-> {
-  const { msg, ctx, maxBytes, token, transport, abortSignal } = params;
-  if (!msg.sticker) {
-    return undefined;
-  }
-  const sticker = msg.sticker;
-  // Skip animated (TGS) and video (WEBM) stickers - only static WEBP supported
-  if (sticker.is_animated || sticker.is_video) {
-    logVerbose("telegram: skipping animated/video sticker (only static stickers supported)");
-    return null;
-  }
-  if (!sticker.file_id) {
-    return null;
-  }
-
-  const file = await resolveTelegramFileWithRetry(ctx, abortSignal);
-  if (!file.file_path) {
-    throw new Error("Telegram getFile returned no file_path for sticker");
-  }
-  const saved = await downloadAndSaveTelegramFile({
-    filePath: file.file_path,
-    token,
-    transport,
-    maxBytes,
-    apiRoot: params.apiRoot,
-    trustedLocalFileRoots: params.trustedLocalFileRoots,
-    dangerouslyAllowPrivateNetwork: params.dangerouslyAllowPrivateNetwork,
-  });
-
-  // Check sticker cache for existing description
-  const cached = sticker.file_unique_id ? getCachedSticker(sticker.file_unique_id) : null;
-  if (cached) {
-    logVerbose(`telegram: sticker cache hit for ${sticker.file_unique_id}`);
-    const fileId = sticker.file_id ?? cached.fileId;
-    const emoji = sticker.emoji ?? cached.emoji;
-    const setName = sticker.set_name ?? cached.setName;
-    if (fileId !== cached.fileId || emoji !== cached.emoji || setName !== cached.setName) {
-      // Refresh cached sticker metadata on hits so sends/searches use latest file_id.
-      cacheSticker({
-        ...cached,
-        fileId,
-        emoji,
-        setName,
-      });
+    const transport = downloadOptions.transport;
+    const fetchImpl = transport ? transport.sourceFetch : globalThis.fetch;
+    if (!transport && !fetchImpl) {
+      throw new Error("fetch is not available; set channels.telegram.proxy in config");
     }
-    return {
-      path: saved.path,
-      contentType: saved.contentType,
-      placeholder: "<media:sticker>",
-      stickerMetadata: {
-        emoji,
-        setName,
-        fileId,
-        fileUniqueId: sticker.file_unique_id,
-        cachedDescription: cached.description,
-      },
+    const apiBase = resolveTelegramApiBase(downloadOptions.apiRoot);
+    const url = `${apiBase}/file/bot${downloadOptions.token}/${filePath}`;
+    return await saveRemoteMedia({
+      url,
+      fetchImpl,
+      dispatcherAttempts: transport?.dispatcherAttempts,
+      trustExplicitProxyDns:
+        transport?.dispatcherAttempts?.some(
+          (attempt) => attempt.dispatcherPolicy?.mode === "explicit-proxy",
+        ) ?? false,
+      shouldRetryFetchError: shouldRetryTelegramTransportFallback,
+      // The update spool and best-effort album/reply callers own failure handling.
+      // Nested retries would multiply this header deadline before those owners act.
+      requestInit: { signal },
+      filePathHint: filePath,
+      maxBytes: downloadOptions.maxBytes,
+      responseHeaderTimeoutMs: TELEGRAM_DOWNLOAD_RESPONSE_HEADER_TIMEOUT_MS,
+      readIdleTimeoutMs: TELEGRAM_DOWNLOAD_IDLE_TIMEOUT_MS,
+      ssrfPolicy: buildTelegramMediaSsrfPolicy(
+        downloadOptions.apiRoot,
+        downloadOptions.dangerouslyAllowPrivateNetwork,
+      ),
+      fallbackContentType: mimeType,
+      originalFilename: telegramFileName,
+    });
+  })();
+  let stickerMetadata: TelegramResolvedMedia["stickerMetadata"];
+  if (sticker) {
+    const cached = sticker.file_unique_id ? await getCachedSticker(sticker.file_unique_id) : null;
+    const fileId = sticker.file_id ?? cached?.fileId;
+    const emoji = sticker.emoji ?? cached?.emoji;
+    const setName = sticker.set_name ?? cached?.setName;
+    if (cached) {
+      if (fileId !== cached.fileId || emoji !== cached.emoji || setName !== cached.setName) {
+        // Refresh cached sticker metadata on hits so sends/searches use latest file_id.
+        await cacheSticker({ ...cached, fileId, emoji, setName });
+      }
+    }
+    stickerMetadata = {
+      emoji,
+      setName,
+      fileId,
+      fileUniqueId: sticker.file_unique_id,
+      ...(cached ? { cachedDescription: cached.description } : {}),
     };
   }
-
-  // Cache miss - return metadata for vision processing
+  const nativeKind = sticker ? "sticker" : (resolveTelegramPrimaryMedia(msg)?.kind ?? "document");
   return {
+    id: saved.id,
     path: saved.path,
+    size: saved.size,
     contentType: saved.contentType,
-    placeholder: "<media:sticker>",
-    stickerMetadata: {
-      emoji: sticker.emoji ?? undefined,
-      setName: sticker.set_name ?? undefined,
-      fileId: sticker.file_id,
-      fileUniqueId: sticker.file_unique_id,
-    },
+    ...(metadata.fileName ? { fileName: metadata.fileName } : {}),
+    kind:
+      nativeKind !== "sticker" && saved.contentType?.startsWith("audio/")
+        ? "audio"
+        : nativeKind === "document" && saved.contentType?.startsWith("image/")
+          ? "image"
+          : nativeKind,
+    fileUniqueId: metadata.fileRef.file_unique_id,
+    savedAt: Date.now(),
+    ...(stickerMetadata ? { stickerMetadata } : {}),
   };
-}
-
-export async function resolveMedia(params: {
-  ctx: TelegramContext;
-  maxBytes: number;
-  token: string;
-  transport?: TelegramTransport;
-  apiRoot?: string;
-  trustedLocalFileRoots?: readonly string[];
-  dangerouslyAllowPrivateNetwork?: boolean;
-  abortSignal?: AbortSignal;
-}): Promise<{
-  path: string;
-  contentType?: string;
-  placeholder: string;
-  stickerMetadata?: StickerMetadata;
-} | null> {
-  const {
-    ctx,
-    maxBytes,
-    token,
-    transport,
-    apiRoot,
-    trustedLocalFileRoots,
-    dangerouslyAllowPrivateNetwork,
-    abortSignal,
-  } = params;
-  const msg = ctx.message;
-  const stickerResolved = await resolveStickerMedia({
-    msg,
-    ctx,
-    maxBytes,
-    token,
-    transport,
-    apiRoot,
-    trustedLocalFileRoots,
-    dangerouslyAllowPrivateNetwork,
-    abortSignal,
-  });
-  if (stickerResolved !== undefined) {
-    return stickerResolved;
-  }
-
-  const metadata = resolveMediaMetadata(msg);
-  const m = metadata.fileRef;
-  if (!m?.file_id) {
-    return null;
-  }
-
-  const file = await resolveTelegramFileWithRetry(ctx, abortSignal);
-  if (!file.file_path) {
-    throw new Error("Telegram getFile returned no file_path");
-  }
-  const saved = await downloadAndSaveTelegramFile({
-    filePath: file.file_path,
-    token,
-    transport,
-    maxBytes,
-    telegramFileName: metadata.fileName,
-    mimeType: metadata.mimeType,
-    apiRoot,
-    trustedLocalFileRoots,
-    dangerouslyAllowPrivateNetwork,
-  });
-  const placeholder = saved.contentType?.startsWith("audio/")
-    ? "<media:audio>"
-    : (resolveTelegramMediaPlaceholder(msg) ?? "<media:document>");
-  return { path: saved.path, contentType: saved.contentType, placeholder };
 }

@@ -1,5 +1,8 @@
 package ai.openclaw.app
 
+import ai.openclaw.app.i18n.NativeStringResources
+import ai.openclaw.app.i18n.nativeString
+import ai.openclaw.app.i18n.notifyNativeLocaleChanged
 import android.content.Context
 import android.content.res.Resources
 import androidx.appcompat.app.AppCompatDelegate
@@ -57,12 +60,8 @@ internal enum class AppLanguage(
 }
 
 internal fun appLanguageFromLocales(locales: LocaleListCompat): AppLanguage =
-  if (locales.isEmpty) {
-    AppLanguage.System
-  } else {
-    (0 until locales.size()).firstNotNullOfOrNull { index -> locales[index]?.let(AppLanguage::fromLocale) }
-      ?: AppLanguage.System
-  }
+  (0 until locales.size()).firstNotNullOfOrNull { index -> locales[index]?.let(AppLanguage::fromLocale) }
+    ?: AppLanguage.System
 
 internal fun currentAppLanguage(): AppLanguage = appLanguageFromLocales(AppCompatDelegate.getApplicationLocales())
 
@@ -70,8 +69,10 @@ internal fun localesForAppLanguage(language: AppLanguage): LocaleListCompat = la
 
 internal fun setAppLanguage(language: AppLanguage) {
   val locales = localesForAppLanguage(language)
+  NativeStringResources.setApplicationLocales(locales)
   if (locales != AppCompatDelegate.getApplicationLocales()) {
     AppCompatDelegate.setApplicationLocales(locales)
+    notifyNativeLocaleChanged()
   }
 }
 
@@ -86,6 +87,8 @@ internal fun appLanguageRowSubtitle(
   systemLanguageTag: String,
 ): String {
   val languageTag = language.languageTag
-  if (languageTag != null) return "OpenClaw translations · $languageTag"
-  return "Follow Android · $systemLanguageTag"
+  if (languageTag != null) {
+    return nativeString("OpenClaw translations · \$languageTag", languageTag)
+  }
+  return nativeString("Follow Android · \$systemLanguageTag", systemLanguageTag)
 }

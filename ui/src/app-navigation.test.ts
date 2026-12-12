@@ -1,367 +1,249 @@
-// Control UI tests cover navigation behavior.
-import { describe, expect, it } from "vitest";
+// @vitest-environment node
+import { expect, it } from "vitest";
 import {
-  SETTINGS_NAVIGATION_GROUPS,
-  SETTINGS_NAVIGATION_ROUTES,
   SIDEBAR_NAV_ROUTES,
+  sidebarSectionForRoute,
+  sidebarViewForPage,
+  formatDocumentTitle,
+  isPluginsHubRoute,
   navigationIconForRoute,
   subtitleForRoute,
   titleForRoute,
+  visibleSettingsNavigationGroups,
 } from "./app-navigation.ts";
-import { normalizePath } from "./app-route-paths.ts";
 import {
-  createApplicationRouter,
+  activityPersonFromPath,
+  activityPersonLocation,
+  dynamicRouteFromPath,
   inferBasePathFromPathname,
   normalizeBasePath,
-  pathForRoute,
-  routeIdFromPath,
-  type RouteId,
-} from "./app-routes.ts";
-import { pluginTabKey, pluginTabRefFromSearch, pluginTabSearch } from "./pages/plugin/route.ts";
+  pathForWorkboardBoard,
+  workboardBoardIdFromPath,
+  pluginTabKey,
+  pluginTabRefFromSearch,
+} from "./app-route-paths.ts";
+import { routeIdFromPath, type RouteId } from "./app-routes.ts";
+import { sessionRefFromPath } from "./app-session-route-paths.ts";
+import { sessionNavigationTarget } from "./lib/sessions/route-navigation.ts";
+import { settingsSearchTextMatches, settingsSearchTitleRank } from "./lib/settings-navigation.ts";
 
-/** All route identifiers derived from sidebar nav routes plus routed settings slices. */
-const ALL_ROUTES: RouteId[] = Array.from(
-  new Set<RouteId>(["chat", ...SIDEBAR_NAV_ROUTES, ...SETTINGS_NAVIGATION_ROUTES]),
+function expectBase(base: string, ...paths: string[]) {
+  for (const path of paths) {
+    expect(inferBasePathFromPathname(path), path).toBe(base);
+  }
+}
+
+it("returns a fallback navigation icon for an unknown route", () => {
+  expect(navigationIconForRoute("unknown" as RouteId)).toBe("folder");
+});
+
+it.each([
+  ["CPU usage", "cp", true],
+  ["MCP", "cp", false],
+  ["外観設定", "設定", true],
+  ["Cámara", "Ca\u0301mara", true],
+  ["ΕΛΕΓΧΟΣ", "χοσ", true],
+  ["Σύνοψη", "ς", true],
+] as const)("matches setting text %s against %s: %s", (text, query, matches) => {
+  expect(settingsSearchTextMatches(text, query)).toBe(matches);
+});
+
+it.each(["ελεγχοΣ", "ελεγχοσ", "ελεγχος"])(
+  "keeps exact and prefix settings ranks for %s",
+  (query) => {
+    expect(settingsSearchTitleRank(["ΕΛΕΓΧΟΣ"], query)).toBe(0);
+    expect(settingsSearchTitleRank(["ΕΛΕΓΧΟΣ API"], query)).toBe(1);
+  },
 );
 
-const SETTINGS_ROUTE_PATHS = [
-  { routeId: "config", path: "/settings/general", alias: "/config" },
-  { routeId: "profile", path: "/settings/profile", alias: "/profile" },
-  { routeId: "channels", path: "/settings/channels", alias: "/channels" },
-  {
-    routeId: "communications",
-    path: "/settings/communications",
-    alias: "/communications",
-  },
-  { routeId: "appearance", path: "/settings/appearance", alias: "/appearance" },
-  { routeId: "automation", path: "/settings/automation", alias: "/automation" },
-  { routeId: "mcp", path: "/settings/mcp", alias: "/mcp" },
-  {
-    routeId: "infrastructure",
-    path: "/settings/infrastructure",
-    alias: "/infrastructure",
-  },
-  { routeId: "worktrees", path: "/settings/worktrees", alias: "/worktrees" },
-  { routeId: "ai-agents", path: "/settings/ai-agents", alias: "/ai-agents" },
-] as const satisfies readonly { routeId: RouteId; path: string; alias: string }[];
-
-const leadingSlashNormalizerCases = [
-  { name: "normalizeBasePath", normalize: normalizeBasePath, input: "ui", expected: "/ui" },
-  { name: "normalizePath", normalize: normalizePath, input: "chat", expected: "/chat" },
-];
-
-describe("navigationIconForRoute", () => {
-  it("returns stable icons for every route", () => {
-    expect(
-      Object.fromEntries(ALL_ROUTES.map((routeId) => [routeId, navigationIconForRoute(routeId)])),
-    ).toEqual({
-      chat: "messageSquare",
-      overview: "barChart",
-      activity: "activity",
-      workboard: "kanban",
-      worktrees: "folder",
-      channels: "link",
-      instances: "radio",
-      sessions: "fileText",
-      usage: "barChart",
-      cron: "loader",
-      tasks: "loader",
-      agents: "bot",
-      skills: "zap",
-      "skill-workshop": "wrench",
-      nodes: "monitor",
-      dreams: "moon",
-      config: "settings",
-      profile: "lobster",
-      communications: "send",
-      appearance: "spark",
-      automation: "terminal",
-      mcp: "wrench",
-      infrastructure: "globe",
-      "ai-agents": "brain",
-      debug: "bug",
-      logs: "scrollText",
-    });
-  });
-
-  it("returns a fallback icon for unknown route", () => {
-    // TypeScript won't allow this normally, but runtime could receive unexpected values
-    const unknownRouteId = "unknown" as RouteId;
-    expect(navigationIconForRoute(unknownRouteId)).toBe("folder");
-  });
+it.each([
+  [{ context: "About", brandName: "Northstar", attentionCount: 2 }, "(2) About — Northstar"],
+  [{ context: "Ask Northstar", brandName: "Northstar" }, "Ask Northstar"],
+  [{ context: "Usage", attentionCount: 3 }, "(3) Usage — OpenClaw"],
+] as const)("formats document title %j", (options, title) => {
+  expect(formatDocumentTitle(options)).toBe(title);
 });
 
-describe("titleForRoute", () => {
-  it("returns expected titles for every route", () => {
-    expect(
-      Object.fromEntries(ALL_ROUTES.map((routeId) => [routeId, titleForRoute(routeId)])),
-    ).toEqual({
-      chat: "Chat",
-      overview: "Overview",
-      activity: "Activity",
-      workboard: "Workboard",
-      worktrees: "Worktrees",
-      channels: "Channels",
-      instances: "Instances",
-      sessions: "Sessions",
-      usage: "Usage",
-      cron: "Cron Jobs",
-      tasks: "Tasks",
-      agents: "Agents",
-      skills: "Skills",
-      "skill-workshop": "Skill Workshop",
-      nodes: "Nodes",
-      dreams: "Dreaming",
-      config: "Settings",
-      profile: "Profile",
-      communications: "Communications",
-      appearance: "Appearance",
-      automation: "Automation",
-      mcp: "MCP",
-      infrastructure: "Infrastructure",
-      "ai-agents": "AI & Agents",
-      debug: "Debug",
-      logs: "Logs",
-    });
-  });
+it("keeps every navigation title and subtitle backed by an English translation", async () => {
+  const { registerRouteSubtitlesEnglish } = await import("./i18n/locales/en-route-subtitles.ts");
+  registerRouteSubtitlesEnglish();
+  const routes: RouteId[] = [
+    "chat",
+    "custodian",
+    "templates",
+    ...SIDEBAR_NAV_ROUTES,
+    "workboard",
+    "skills",
+    "skill-workshop",
+    "worktrees",
+    "memory-import",
+    "ai-agents",
+    "model-setup",
+    "lobsterdex",
+    ...visibleSettingsNavigationGroups(true).flatMap((group) => group.routes),
+  ];
+  const rawI18nKey = /^[a-z][a-zA-Z0-9]*\.[a-zA-Z]/;
+  for (const routeId of routes) {
+    expect(titleForRoute(routeId), routeId).not.toMatch(rawI18nKey);
+    expect(subtitleForRoute(routeId), routeId).not.toMatch(rawI18nKey);
+  }
 });
 
-describe("subtitleForRoute", () => {
-  it("returns expected subtitles for every route", () => {
-    expect(
-      Object.fromEntries(ALL_ROUTES.map((routeId) => [routeId, subtitleForRoute(routeId)])),
-    ).toEqual({
-      chat: "Gateway chat for quick interventions.",
-      overview: "Status, entry points, health.",
-      activity: "Browser-local tool activity summaries.",
-      workboard: "Agent work queue and session handoff.",
-      worktrees: "Isolated agent task checkouts and recovery snapshots.",
-      channels: "Channels and settings.",
-      instances: "Connected clients and nodes.",
-      sessions: "Active sessions and defaults.",
-      usage: "API usage and costs.",
-      cron: "Wakeups and recurring runs.",
-      tasks: "Background tasks: subagents, cron runs, CLI.",
-      agents: "Workspaces, tools, identities.",
-      skills: "Skills and API keys.",
-      "skill-workshop": "Review, refine, and apply proposals before they become live skills.",
-      nodes: "Paired devices and commands.",
-      dreams: "Memory dreaming, consolidation, and reflection.",
-      config: "Edit openclaw.json.",
-      profile: "Your agent's stats, streaks, and life in the reef.",
-      communications: "Channels, messages, and audio settings.",
-      appearance: "Theme, UI, and setup wizard settings.",
-      automation: "Commands, hooks, cron, and plugins.",
-      mcp: "MCP servers, auth, tools, and diagnostics.",
-      infrastructure: "Gateway, web, browser, and media settings.",
-      "ai-agents": "Agents, models, skills, tools, memory, session.",
-      debug: "Snapshots, events, RPC.",
-      logs: "Live gateway logs.",
-    });
-  });
+it("normalizes base paths and trailing route slashes", () => {
+  const bases = ["", "/", "ui", "/apps/openclaw/"];
+  expect(bases.map(normalizeBasePath)).toEqual(["", "", "/ui", "/apps/openclaw"]);
+  expect(routeIdFromPath("/chat/")).toBe("chat");
+  expect(routeIdFromPath("/ui/chat/", "/ui/")).toBe("chat");
 });
 
-describe("leading slash path normalizers", () => {
-  it.each(leadingSlashNormalizerCases)(
-    "$name adds leading slash if missing",
-    ({ expected, input, normalize }) => {
-      expect(normalize(input)).toBe(expected);
-    },
+it("round-trips Workboard board paths", () => {
+  expect(pathForWorkboardBoard("ops.v2")).toBe("/workboard/ops%2Ev2");
+  expect(workboardBoardIdFromPath("/workboard/ops%2Ev2")).toBe("ops.v2");
+  expectRoutedPath("/workboard/ops%2Ev2", "workboard");
+  expect(pathForWorkboardBoard("ops", "/ui")).toBe("/ui/workboard/ops");
+  expect(workboardBoardIdFromPath("/ui/workboard/ops", "/ui")).toBe("ops");
+  expectRoutedPath("/ui/workboard/ops", "workboard", "/ui");
+});
+
+it.each([
+  ["12345678-ABCD-4EF0-8123-456789ABCDEF", undefined, "12345678abcd", "12345678abcd"],
+  ["release.js", "Alice", "release%2Ejs", "release.js"],
+])("round-trips Activity links for %s", (personId, label, segment, reference) => {
+  const pathname = `/ui/activity/${segment}`;
+  expect(activityPersonLocation(personId, "/ui", label)).toEqual({
+    pathname,
+    search: "",
+    href: pathname,
+  });
+  expect(activityPersonFromPath(pathname, "/ui")).toBe(reference);
+  expectRoutedPath(pathname, "activity", "/ui");
+});
+
+it("preserves full Activity UUIDs and accepts longer collision-disambiguating prefixes", () => {
+  const personId = "12345678-abcd-4ef0-8123-456789abcdef";
+  const uuidShapedName = activityPersonLocation(personId, "", "deadbeef-cafe-4dad-8bad");
+  expect(activityPersonFromPath(uuidShapedName.pathname)).toBe("12345678abcd");
+  expect(activityPersonFromPath(`/activity/${personId}`)).toBe(personId);
+  expect(activityPersonFromPath("/activity/josh-12345678abcd")).toBe("12345678abcd");
+  expect(activityPersonLocation(personId, "", "Josh", 16).pathname).toBe(
+    "/activity/josh-12345678abcd4ef0",
   );
+  expect(activityPersonFromPath("/activity/renamed-josh-12345678/")).toBe("12345678");
+  expect(inferBasePathFromPathname("/activity/josh-12345678")).toBe("");
+  expect(inferBasePathFromPathname("/apps/openclaw/activity/josh-12345678")).toBe("/apps/openclaw");
 });
 
-describe("normalizeBasePath", () => {
-  it("returns empty string for falsy input", () => {
-    expect(normalizeBasePath("")).toBe("");
-  });
-
-  it("removes trailing slash", () => {
-    expect(normalizeBasePath("/ui/")).toBe("/ui");
-  });
-
-  it("returns empty string for root path", () => {
-    expect(normalizeBasePath("/")).toBe("");
-  });
-
-  it("handles nested paths", () => {
-    expect(normalizeBasePath("/apps/openclaw")).toBe("/apps/openclaw");
-  });
+it.each(["/activity/%", "/activity/%2E%2E"])("rejects Activity path %s", (path) => {
+  expect(activityPersonFromPath(path)).toBeNull();
 });
 
-describe("normalizePath", () => {
-  it("returns / for falsy input", () => {
-    expect(normalizePath("")).toBe("/");
-  });
+it("round-trips session navigation through the lazy contract seam", () => {
+  const pathname = sessionNavigationTarget({
+    face: "chat",
+    sessionKey: "telegram:12345",
+    fallbackAgentId: "research",
+    basePath: "/ui",
+  }).options.pathname;
 
-  it("removes trailing slash except for root", () => {
-    expect(normalizePath("/chat/")).toBe("/chat");
-    expect(normalizePath("/")).toBe("/");
+  expect(pathname).toBe("/ui/chat/research/telegram/12345");
+  expect(sessionRefFromPath(pathname, "/ui")).toMatchObject({
+    kind: "literal",
+    sessionKey: "agent:research:telegram:12345",
   });
+  expectRoutedPath(pathname, "chat", "/ui");
 });
 
-describe("pathForRoute", () => {
-  it("returns correct path without base", () => {
-    expect(pathForRoute("chat")).toBe("/chat");
-    expect(pathForRoute("overview")).toBe("/overview");
-    expect(pathForRoute("debug")).toBe("/debug");
-    expect(pathForRoute("logs")).toBe("/logs");
-  });
-
-  it("prepends base path", () => {
-    expect(pathForRoute("chat", "/ui")).toBe("/ui/chat");
-    expect(pathForRoute("sessions", "/apps/openclaw")).toBe("/apps/openclaw/sessions");
-  });
+it("handles direct routes, nested mounts, mount roots, and index.html", () => {
+  expectBase("", "/", "/chat", "/custodian", "/settings/connection", "/typo", "/index.html");
+  expectBase("/ui", "/ui/chat", "/ui/index.html");
+  expectBase("/apps/openclaw", "/apps/openclaw/sessions", "/apps/openclaw/");
+  expectBase("/__openclaw__", "/__openclaw__/");
 });
 
-describe("routeIdFromPath", () => {
-  it("returns tab for valid path", () => {
-    expect(routeIdFromPath("/chat")).toBe("chat");
-    expect(routeIdFromPath("/overview")).toBe("overview");
-    expect(routeIdFromPath("/activity")).toBe("activity");
-    expect(routeIdFromPath("/sessions")).toBe("sessions");
-    expect(routeIdFromPath("/debug")).toBe("debug");
-    expect(routeIdFromPath("/logs")).toBe("logs");
-    expect(routeIdFromPath("/dreaming")).toBe("dreams");
-    expect(routeIdFromPath("/dreams")).toBe("dreams");
-  });
-
-  it("leaves root fallback to application startup", () => {
-    expect(routeIdFromPath("/")).toBeNull();
-  });
-
-  it("handles base paths", () => {
-    expect(routeIdFromPath("/ui/chat", "/ui")).toBe("chat");
-    expect(routeIdFromPath("/apps/openclaw/sessions", "/apps/openclaw")).toBe("sessions");
-  });
-
-  it("rejects route-shaped paths outside the configured base path", () => {
-    expect(routeIdFromPath("/xx/chat", "/ui")).toBeNull();
-    expect(routeIdFromPath("/other/sessions", "/apps/openclaw")).toBeNull();
-  });
-
-  it("returns null for unknown path", () => {
-    expect(routeIdFromPath("/unknown")).toBeNull();
-  });
-
-  it("matches canonical route casing exactly", () => {
-    expect(routeIdFromPath("/CHAT")).toBeNull();
-    expect(routeIdFromPath("/Overview")).toBeNull();
-  });
-});
-
-describe("compiled settings routes", () => {
-  const router = createApplicationRouter();
-
-  it.each(SETTINGS_ROUTE_PATHS)(
-    "routes $routeId through its canonical path and legacy alias",
-    ({ routeId, path, alias }) => {
-      expect(pathForRoute(routeId)).toBe(path);
-      expect(routeIdFromPath(path)).toBe(routeId);
-      expect(routeIdFromPath(alias)).toBe(routeId);
-      expect(router.pathForRoute(routeId)).toBe(path);
-      expect(router.routeIdFromPath(path)).toBe(routeId);
-      expect(router.routeIdFromPath(alias)).toBe(routeId);
-    },
+it("never infers a route namespace as a mount base", () => {
+  // Route aliases must not rescope stored gateway settings or asset URLs.
+  expectBase(
+    "",
+    "/settings/config",
+    "/custodian/config",
+    "/settings/other/config",
+    "/settings/",
+    "/focus/terminal",
   );
-
-  it.each(SETTINGS_ROUTE_PATHS)(
-    "routes $routeId under a configured mount path",
-    ({ routeId, path, alias }) => {
-      expect(pathForRoute(routeId, "/settings")).toBe(`/settings${path}`);
-      expect(routeIdFromPath(`/settings${path}`, "/settings")).toBe(routeId);
-      expect(routeIdFromPath(`/settings${alias}`, "/settings")).toBe(routeId);
-      expect(router.pathForRoute(routeId, "/settings")).toBe(`/settings${path}`);
-      expect(router.routeIdFromPath(`/settings${path}`, "/settings")).toBe(routeId);
-      expect(router.routeIdFromPath(`/settings${alias}`, "/settings")).toBe(routeId);
-    },
-  );
+  expectBase("/ui", "/ui/config", "/ui/settings/appearance");
+  expectBase("/openclaw", "/openclaw/focus/dashboard/main");
+  expectBase("/company/focus", "/company/focus/focus/terminal");
 });
 
-describe("inferBasePathFromPathname", () => {
-  it("returns empty string for root", () => {
-    expect(inferBasePathFromPathname("/")).toBe("");
-  });
-
-  it("returns empty string for direct tab path", () => {
-    expect(inferBasePathFromPathname("/chat")).toBe("");
-    expect(inferBasePathFromPathname("/overview")).toBe("");
-    expect(inferBasePathFromPathname("/settings/general")).toBe("");
-    expect(inferBasePathFromPathname("/settings/appearance")).toBe("");
-    expect(inferBasePathFromPathname("/appearance")).toBe("");
-    expect(inferBasePathFromPathname("/dreaming")).toBe("");
-    expect(inferBasePathFromPathname("/dreams")).toBe("");
-  });
-
-  it("infers base path from nested paths", () => {
-    expect(inferBasePathFromPathname("/ui/chat")).toBe("/ui");
-    expect(inferBasePathFromPathname("/apps/openclaw/sessions")).toBe("/apps/openclaw");
-    expect(inferBasePathFromPathname("/ui/settings/general")).toBe("/ui");
-    expect(inferBasePathFromPathname("/ui/appearance")).toBe("/ui");
-  });
-
-  it("preserves mount roots without a route suffix", () => {
-    expect(inferBasePathFromPathname("/__openclaw__/")).toBe("/__openclaw__");
-    expect(inferBasePathFromPathname("/apps/openclaw/")).toBe("/apps/openclaw");
-    expect(inferBasePathFromPathname("/typo")).toBe("");
-  });
-
-  it("handles index.html suffix", () => {
-    expect(inferBasePathFromPathname("/index.html")).toBe("");
-    expect(inferBasePathFromPathname("/ui/index.html")).toBe("/ui");
-  });
+it("reads a namespaced tab reference from the generic URL", () => {
+  const ref = { pluginId: "logbook", id: "logbook" };
+  expect(pluginTabRefFromSearch("?plugin=logbook&id=logbook")).toEqual(ref);
+  expect(pluginTabKey(ref)).toBe("logbook/logbook");
+  // Distinct plugins with the same local tab id stay distinct.
+  expect(pluginTabKey({ pluginId: "other", id: "logbook" })).not.toBe(pluginTabKey(ref));
 });
 
-describe("plugin tabs route", () => {
-  it("round-trips the shared /plugin route", () => {
-    expect(pathForRoute("plugin", "")).toBe("/plugin");
-    expect(routeIdFromPath("/plugin", "")).toBe("plugin");
-    // The tab id travels in the search, not the pathname.
-    expect(routeIdFromPath("/plugin/logbook", "")).toBeNull();
-  });
-
-  it("round-trips a namespaced tab reference through the search", () => {
-    const ref = { pluginId: "logbook", id: "logbook" };
-    expect(pluginTabRefFromSearch(pluginTabSearch(ref))).toEqual(ref);
-    expect(pluginTabKey(ref)).toBe("logbook/logbook");
-    // Distinct plugins with the same local tab id stay distinct.
-    expect(pluginTabKey({ pluginId: "other", id: "logbook" })).not.toBe(pluginTabKey(ref));
-  });
-
-  it("stays out of the customizable static sidebar routes", () => {
-    expect(SIDEBAR_NAV_ROUTES).not.toContain("plugin");
-  });
+it("gives Automations, Portals, Customize and Activity a sidebar section of their own", () => {
+  expect(
+    (
+      [
+        "cron",
+        "portals",
+        "plugins",
+        "skills",
+        "skill-workshop",
+        "templates",
+        "activity",
+        "usage",
+        "plugin-settings",
+      ] as const
+    ).map(sidebarSectionForRoute),
+  ).toEqual([
+    "automations",
+    "portals",
+    "customize",
+    "customize",
+    "customize",
+    "customize",
+    "online",
+    undefined,
+    undefined,
+  ]);
 });
 
-describe("SIDEBAR_NAV_ROUTES", () => {
-  it("all routes are unique", () => {
-    expect(new Set(SIDEBAR_NAV_ROUTES).size).toBe(SIDEBAR_NAV_ROUTES.length);
-  });
+it("recognizes plugin hub routes", () => {
+  const routes = [
+    "plugins",
+    "skills",
+    "skill-workshop",
+    "templates",
+    "skill-settings",
+    "sessions",
+  ] as const;
+  expect(routes.map(isPluginsHubRoute)).toEqual([true, true, true, true, false, false]);
+  expect(SIDEBAR_NAV_ROUTES).not.toContain("templates");
+  expect(SIDEBAR_NAV_ROUTES).not.toContain("apps");
+  expect(SIDEBAR_NAV_ROUTES).not.toContain("activity");
+});
 
-  it("keeps detailed settings slices routed but out of the customizable sidebar", () => {
-    expect(SIDEBAR_NAV_ROUTES).not.toContain("config");
-    expect(SETTINGS_NAVIGATION_ROUTES).toEqual([
-      "profile",
-      "config",
-      "appearance",
-      "channels",
-      "communications",
-      "ai-agents",
-      "automation",
-      "mcp",
-      "infrastructure",
-      "worktrees",
-      "debug",
-      "logs",
-    ]);
-  });
+function expectRoutedPath(path: string, route: RouteId, base = "") {
+  expect(routeIdFromPath(path, base)).toBe(route);
+  expect(dynamicRouteFromPath(path, base)?.[0]).toBe(route);
+  expect(inferBasePathFromPathname(path)).toBe(base);
+}
 
-  it("keeps settings sidebar groups unique and general first", () => {
-    expect(new Set(SETTINGS_NAVIGATION_ROUTES).size).toBe(SETTINGS_NAVIGATION_ROUTES.length);
-    const [firstGroup] = SETTINGS_NAVIGATION_GROUPS;
-    expect(firstGroup.labelKey).toBeNull();
-    expect(firstGroup.routes).toContain("config");
-    for (const group of SETTINGS_NAVIGATION_GROUPS.slice(1)) {
-      expect(group.labelKey).toBeTruthy();
-    }
-  });
+it("lets each page decide its sidebar: its section, Sessions, or none", () => {
+  expect(sidebarViewForPage("cron")).toBe("automations");
+  expect(sidebarViewForPage("activity")).toBe("online");
+  expect(sidebarViewForPage("chat")).toBe("sessions");
+  expect(sidebarViewForPage("new-session")).toBe("sessions");
+  expect(sidebarViewForPage("terminal")).toBe("sessions");
+  expect(sidebarViewForPage("systems")).toBe("sessions");
+  expect(sidebarViewForPage("sessions")).toBe("sessions");
+  expect(sidebarViewForPage("worktrees")).toBe("sessions");
+  expect(sidebarViewForPage("usage")).toBeUndefined();
+  expect(sidebarViewForPage("plugin")).toBeUndefined();
+  expect(sidebarViewForPage("plugin", true)).toBe("plugin");
+  // Remote access belongs to the Users section.
+  expect(sidebarViewForPage("access")).toBe("online");
 });

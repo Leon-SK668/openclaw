@@ -1,909 +1,428 @@
-// Control UI E2E tests cover the redesigned chat composer.
-import { chromium } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { expect, it } from "vitest";
+import { waitForControlUiProofSurface } from "../test-helpers/control-ui-e2e-screenshot.ts";
 import {
-  canRunPlaywrightChromium,
   installMockGateway,
-  resolvePlaywrightChromiumExecutablePath,
-  startControlUiE2eServer,
-  type ControlUiE2eServer,
+  type ControlUiMockGatewayScenario,
 } from "../test-helpers/control-ui-e2e.ts";
+import { revealChatModelOption } from "../test-helpers/select-picker-e2e.ts";
+import {
+  bottom,
+  layoutBox,
+  right,
+  exactButton,
+  polledFocus,
+  polledAttribute,
+  polledCount,
+  polledText,
+  polledVisible,
+} from "./chat-presentation.test-support.ts";
+import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
 
-const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
-const chromiumAvailable = canRunPlaywrightChromium(chromiumExecutablePath);
-const allowMissingChromium = process.env.OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM === "1";
-const describeControlUiE2e = chromiumAvailable || !allowMissingChromium ? describe : describe.skip;
+const suite = createControlUiE2eSuite({
+  name: "Control UI chat composer redesign",
+});
+type Model = NonNullable<ControlUiMockGatewayScenario["models"]>[number];
+const modelFixture = (extra: Partial<Model> = {}): Model => ({
+  id: "gpt-5.5",
+  name: "GPT-5.5",
+  provider: "openai",
+  ...extra,
+});
 
-let server: ControlUiE2eServer;
-
-describeControlUiE2e("Control UI chat composer redesign", () => {
-  beforeAll(async () => {
-    server = await startControlUiE2eServer();
-  });
-
-  afterAll(async () => {
-    await server?.close();
-  });
-
-  it("keeps model and settings in the bottom bar and switches the primary action with input state", async () => {
-    const browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-    const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      assistantName: "Rosita",
-      deferredMethods: ["chat.send"],
-      models: [
-        { id: "gpt-5.5", name: "GPT-5.5", provider: "openai" },
-        {
-          id: "gpt-5.4-pro",
-          name: "GPT-5.4 Pro",
-          provider: "openai",
-          available: true,
+suite.define(() => {
+  it.each([
+    { width: 390, height: 844 },
+    { width: 1280, height: 900 },
+  ])("shows model provider, reasoning and speed in the composer at $width px", async (viewport) => {
+    await suite.withPage({ viewport }, async ({ page }) => {
+      const gateway = await installMockGateway(page, {
+        agentModel: "openai/gpt-5.5",
+        historyMessages: [{ role: "assistant", content: "Ready to review the draft." }],
+        sessionInfo: {
+          model: "gpt-5.5",
+          modelProvider: "openai",
+          thinkingLevel: "high",
+          agentRuntime: { id: "openclaw", source: "session" },
         },
-        {
-          id: "gpt-5.3-codex-spark",
-          name: "GPT-5.3 Codex Spark",
-          provider: "codex",
-          available: false,
-        },
-        {
-          id: "claude-sonnet-4-6",
-          name: "Claude Sonnet 4.6",
-          provider: "anthropic",
-        },
-      ],
-      methodResponses: {
-        "models.authStatus": {
-          ts: Date.now(),
-          providers: [
-            {
-              provider: "openai",
-              displayName: "Codex",
-              status: "ok",
-              profiles: [{ profileId: "codex", type: "oauth", status: "ok" }],
-              usage: { providerId: "openai", windows: [{ label: "Week", usedPercent: 72 }] },
-            },
-          ],
-        },
-        "sessions.list": {
-          count: 1,
-          defaults: {
-            contextTokens: 200_000,
-            model: "gpt-5.5",
-            modelProvider: "openai",
-            thinkingDefault: "high",
+        models: [
+          modelFixture({
+            reasoning: true,
             thinkingLevels: [
-              { id: "off", label: "off" },
               { id: "low", label: "low" },
-              { id: "medium", label: "medium" },
               { id: "high", label: "high" },
             ],
-          },
-          path: "",
-          sessions: [
-            {
-              contextTokens: 200_000,
-              displayName: "Main",
-              hasActiveRun: false,
-              key: "main",
-              kind: "direct",
-              label: "Main",
-              model: "gpt-5.5",
-              modelProvider: "openai",
-              status: "done",
-              totalTokens: 46_000,
-              totalTokensFresh: true,
-              updatedAt: Date.now(),
-            },
-          ],
-          ts: Date.now(),
-        },
-      },
+            thinkingDefault: "high",
+            supportsFastMode: true,
+            available: true,
+            agentRuntime: { id: "openclaw", source: "model" },
+            serviceTiers: ["priority", "ultrafast"],
+          }),
+        ],
+      });
+      await page.goto(suite.server.baseUrl + "chat");
+      const composer = page.locator(".agent-chat__input--chat");
+      const editor = composer.locator("textarea");
+      await editor.fill("Keep this draft.");
+      const model = composer.locator("[data-chat-model-select]");
+      const effort = composer.locator("[data-chat-thinking-select]");
+      // Assert the independent entry point first: current main has no mobile Effort control.
+      await polledVisible(effort).toBe(true);
+      const narrow = viewport.width === 390;
+      const effortIndicator = narrow
+        ? ".chat-controls__effort-gauge"
+        : ".chat-controls__inline-select-label";
+      const speedIndicator = narrow
+        ? ".chat-controls__effort-fast-badge"
+        : ".chat-controls__effort-zap";
+      const providerIcon = model.locator('[data-provider-icon="codex"]');
+      await polledCount(providerIcon).toBe(1);
+      if (!narrow) {
+        await polledVisible(providerIcon).toBe(true);
+      }
+      await polledVisible(effort.locator(effortIndicator)).toBe(true);
+      await polledAttribute(effort, "aria-label").toContain("High");
+      await effort.click();
+      await composer.getByRole("radio", { name: "Fast", exact: true }).click();
+      await polledAttribute(effort, "aria-label").toContain("Fast");
+      await polledVisible(effort.locator(speedIndicator)).toBe(true);
+      await composer.getByRole("radio", { name: "Ultrafast", exact: true }).click();
+      await polledAttribute(effort, "aria-label").toContain("Ultrafast");
+      await polledVisible(
+        effort.locator(speedIndicator + ".chat-controls__effort-zap--ultrafast"),
+      ).toBe(true);
+      expect((await gateway.getRequests("sessions.patch")).map(({ params }) => params)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ fastMode: true }),
+          expect.objectContaining({ fastMode: "ultrafast" }),
+        ]),
+      );
+      expect(await editor.inputValue()).toBe("Keep this draft.");
+      expect(await gateway.getRequests("chat.send")).toHaveLength(0);
     });
-
-    try {
-      await page.goto(`${server.baseUrl}chat`);
-      await gateway.waitForRequest("chat.metadata");
-      expect(await gateway.getRequests("models.list")).toHaveLength(0);
-
-      const composer = page.locator(".agent-chat__input");
-      const composerShell = page.locator(".agent-chat__composer-shell");
-      const chatContent = page.locator("main.content--chat");
-      const chatMain = page.locator(".chat-workbench__main");
-      const model = composer.locator('[data-chat-model-select="true"]');
-      const usage = composer.locator('[data-chat-provider-usage="true"]');
-      const contextUsage = composer.locator(".context-ring");
-      const textarea = composer.locator("textarea");
-      const attach = composer.locator(
-        'summary.agent-chat__input-btn--attach[aria-label="Add attachment"]',
-      );
-      const camera = composerShell.locator(".agent-chat__camera-btn");
-      const takePhoto = composerShell.getByRole("menuitem", { name: "Take photo" });
-      const settings = composer.getByRole("button", { name: "Chat settings", exact: true });
-      const splitView = page.getByRole("button", { name: "Open split view" });
-      const voice = page.getByRole("button", { name: "Start voice input" });
-
-      await expect.poll(() => model.isVisible()).toBe(true);
-      await expect.poll(() => contextUsage.isVisible()).toBe(true);
-      await expect.poll(() => usage.isVisible()).toBe(false);
-      await expect.poll(() => settings.isVisible()).toBe(true);
-      await expect.poll(() => splitView.isVisible()).toBe(true);
-      await expect
-        .poll(() =>
-          splitView.evaluate((node) => node.closest(".agent-chat__composer-shell") == null),
-        )
-        .toBe(true);
-      await expect.poll(() => attach.isVisible()).toBe(true);
-      await expect.poll(() => camera.isVisible()).toBe(false);
-      await expect.poll(() => voice.isVisible()).toBe(true);
-      await expect
-        .poll(() =>
-          attach.evaluate((node) => node.closest(".agent-chat__composer-input-row") != null),
-        )
-        .toBe(true);
-      await expect
-        .poll(() =>
-          voice.evaluate((node) => node.closest(".agent-chat__composer-input-row") != null),
-        )
-        .toBe(true);
-      await expect
-        .poll(() => model.evaluate((node) => node.closest(".agent-chat__composer-footer") != null))
-        .toBe(true);
-      await expect.poll(() => composer.locator(".agent-chat__composer-header").count()).toBe(0);
-      await expect
-        .poll(() => model.locator(".chat-controls__inline-select-label").textContent())
-        .toBe("GPT-5.5 · High");
-      await expect.poll(() => contextUsage.locator(".context-ring__detail").count()).toBe(0);
-      await expect
-        .poll(() => contextUsage.getAttribute("aria-label"))
-        .toBe("Session context usage: 46k of 200k (23%)");
-      await expect
-        .poll(() =>
-          contextUsage.evaluate((node) => node.closest(".agent-chat__composer-meta") != null),
-        )
-        .toBe(true);
-      await contextUsage.click();
-      await expect.poll(() => usage.isVisible()).toBe(true);
-      await expect
-        .poll(async () =>
-          (await composer.locator(".context-usage__limit").first().textContent())
-            ?.replace(/\s+/g, " ")
-            .trim(),
-        )
-        .toBe("Weekly · all models 72%");
-      await contextUsage.click();
-
-      await model.click();
-      const thinkingSlider = composer.locator('[data-chat-thinking-slider="true"]');
-      const speedButtons = composer.locator("[data-chat-speed-option]");
-      await expect
-        .poll(() => thinkingSlider.getAttribute("data-chat-thinking-values"))
-        .toBe("off,low,medium,high");
-      await expect.poll(() => thinkingSlider.inputValue()).toBe("3");
-      await expect
-        .poll(async () => (await speedButtons.allTextContents()).map((label) => label.trim()))
-        .toEqual(["Standard", "Fast"]);
-      await expect
-        .poll(() => composer.locator(".chat-controls__model-option-icon").count())
-        .toBe(0);
-      await expect
-        .poll(() => composer.locator(".chat-controls__provider-icon").count())
-        .toBeGreaterThan(0);
-      // Reasoning and speed commit immediately; the picker stays open so all
-      // three controls can be adjusted together.
-      await thinkingSlider.press("Home");
-      await thinkingSlider.press("ArrowRight");
-      await expect
-        .poll(async () =>
-          (await gateway.getRequests("sessions.patch")).some(
-            (request) =>
-              typeof request.params === "object" &&
-              request.params !== null &&
-              "thinkingLevel" in request.params &&
-              request.params.thinkingLevel === "low",
-          ),
-        )
-        .toBe(true);
-      await expect.poll(() => model.getAttribute("data-chat-thinking-value")).toBe("low");
-      await expect.poll(() => thinkingSlider.inputValue()).toBe("1");
-      await composer.locator('[data-chat-speed-option="on"]').click();
-      await expect
-        .poll(async () =>
-          (await gateway.getRequests("sessions.patch")).some(
-            (request) =>
-              typeof request.params === "object" &&
-              request.params !== null &&
-              "fastMode" in request.params &&
-              request.params.fastMode === true,
-          ),
-        )
-        .toBe(true);
-      await expect
-        .poll(() => composer.locator('[data-chat-speed-option="on"]').getAttribute("aria-pressed"))
-        .toBe("true");
-      await page.keyboard.press("Escape");
-      await expect
-        .poll(() => composer.locator(".chat-controls__inline-select-menu").isVisible())
-        .toBe(false);
-      await model.click();
-      await expect
-        .poll(() => composer.locator('[data-chat-speed-option="on"]').getAttribute("aria-pressed"))
-        .toBe("true");
-      await expect
-        .poll(() => composer.locator('[data-chat-thinking-slider="true"]').count())
-        .toBe(1);
-      const providerButtons = composer.locator("[data-chat-model-provider]");
-      await expect
-        .poll(async () => (await providerButtons.allTextContents()).map((label) => label.trim()))
-        .toEqual(["OpenAI", "Anthropic"]);
-      await expect
-        .poll(() => composer.locator('[data-chat-model-provider-group="openai"]').textContent())
-        .toContain("GPT-5.4 Pro");
-      await providerButtons.filter({ hasText: "Anthropic" }).click();
-      const anthropicModels = composer.locator('[data-chat-model-provider-group="anthropic"]');
-      await expect.poll(() => anthropicModels.isVisible()).toBe(true);
-      await expect.poll(() => anthropicModels.textContent()).toContain("Claude Sonnet 4.6");
-      await model.click();
-
-      const [
-        chatContentBox,
-        chatMainBox,
-        composerShellBox,
-        composerBox,
-        modelBox,
-        textareaBox,
-        attachBox,
-        voiceBox,
-      ] = await Promise.all([
-        chatContent.boundingBox(),
-        chatMain.boundingBox(),
-        composerShell.boundingBox(),
-        composer.boundingBox(),
-        model.boundingBox(),
-        textarea.boundingBox(),
-        attach.boundingBox(),
-        voice.boundingBox(),
-      ]);
-      expect(chatContentBox).not.toBeNull();
-      expect(chatMainBox).not.toBeNull();
-      expect(composerShellBox).not.toBeNull();
-      expect(composerBox).not.toBeNull();
-      expect(modelBox).not.toBeNull();
-      expect(textareaBox).not.toBeNull();
-      expect(attachBox).not.toBeNull();
-      expect(voiceBox).not.toBeNull();
-      if (
-        !chatContentBox ||
-        !chatMainBox ||
-        !composerShellBox ||
-        !composerBox ||
-        !modelBox ||
-        !textareaBox ||
-        !attachBox ||
-        !voiceBox
-      ) {
-        throw new Error("expected composer controls to have layout boxes");
-      }
-      expect(Math.abs(chatMainBox.x - chatContentBox.x)).toBeLessThanOrEqual(1);
-      expect(composerShellBox.width).toBeGreaterThanOrEqual(767);
-      expect(composerShellBox.width).toBeLessThanOrEqual(769);
-      expect(
-        Math.abs(
-          composerShellBox.x + composerShellBox.width / 2 - (chatMainBox.x + chatMainBox.width / 2),
-        ),
-      ).toBeLessThanOrEqual(1);
-      expect(composerBox.height).toBeLessThanOrEqual(120);
-      expect(modelBox.y).toBeGreaterThanOrEqual(textareaBox.y);
-      expect(attachBox.x + attachBox.width).toBeLessThanOrEqual(
-        composerBox.x + composerBox.width + 1,
-      );
-      expect(voiceBox.x).toBeGreaterThanOrEqual(attachBox.x + attachBox.width - 1);
-      expect(voiceBox.x + voiceBox.width).toBeLessThanOrEqual(
-        composerBox.x + composerBox.width + 1,
-      );
-      await expect
-        .poll(() =>
-          voice.evaluate(
-            (node) =>
-              Number.parseFloat(getComputedStyle(node).borderRadius) ===
-              Number.parseFloat(
-                getComputedStyle(node.closest(".agent-chat__input") as HTMLElement).borderRadius,
-              ),
-          ),
-        )
-        .toBe(true);
-
-      await page.setViewportSize({ width: 1280, height: 900 });
-      const [compactChatMainBox, compactComposerShellBox] = await Promise.all([
-        chatMain.boundingBox(),
-        composerShell.boundingBox(),
-      ]);
-      expect(compactChatMainBox).not.toBeNull();
-      expect(compactComposerShellBox).not.toBeNull();
-      if (!compactChatMainBox || !compactComposerShellBox) {
-        throw new Error("expected compact composer layout boxes");
-      }
-      expect(compactComposerShellBox.width).toBeGreaterThanOrEqual(767);
-      expect(compactComposerShellBox.width).toBeLessThanOrEqual(769);
-      expect(
-        Math.abs(
-          compactComposerShellBox.x +
-            compactComposerShellBox.width / 2 -
-            (compactChatMainBox.x + compactChatMainBox.width / 2),
-        ),
-      ).toBeLessThanOrEqual(1);
-
-      await settings.click();
-      const settingsDialog = page.getByRole("dialog", { name: "Chat settings" });
-      await expect.poll(() => settingsDialog.isVisible()).toBe(true);
-      await expect
-        .poll(() => settingsDialog.locator(".chat-settings-popover__label").allTextContents())
-        .toEqual(["Chat", "Voice"]);
-      await expect
-        .poll(() => settingsDialog.locator('[aria-label="Voice options"]').isVisible())
-        .toBe(true);
-      const voiceSelect = settingsDialog.locator('[data-talk-select="voice"] select');
-      await voiceSelect.selectOption("cedar");
-      await expect
-        .poll(() => voiceSelect.evaluate((node) => (node as HTMLSelectElement).value))
-        .toBe("cedar");
-      await settings.click();
-      await expect.poll(() => settingsDialog.isVisible()).toBe(false);
-
-      await textarea.fill("Send this message");
-      await expect
-        .poll(() => page.getByRole("button", { name: "Send message" }).isVisible())
-        .toBe(true);
-      await expect
-        .poll(() => page.getByRole("button", { name: "Start voice input" }).count())
-        .toBe(0);
-
-      await page.getByRole("button", { name: "Send message" }).click();
-      const sendRequest = await gateway.waitForRequest("chat.send");
-      const runId =
-        typeof sendRequest.params === "object" &&
-        sendRequest.params !== null &&
-        "idempotencyKey" in sendRequest.params
-          ? String(sendRequest.params.idempotencyKey)
-          : "";
-      await gateway.resolveDeferred("chat.send", { runId, status: "started" });
-      await gateway.emitGatewayEvent("chat", {
-        deltaText: "Working on it.",
-        message: {
-          content: [{ text: "Working on it.", type: "text" }],
-          role: "assistant",
-          timestamp: Date.now(),
-        },
-        runId,
-        sessionKey: "main",
-        state: "delta",
-      });
-      const progress = composer.locator(".agent-chat__composer-run-status .agent-chat__run-status");
-      await expect.poll(() => progress.isVisible()).toBe(true);
-      await expect.poll(() => progress.textContent()).toContain("Rosita is responding");
-      await expect
-        .poll(() =>
-          progress.evaluate((node) => node.closest(".agent-chat__composer-controls") != null),
-        )
-        .toBe(true);
-      const [
-        activeSettingsBox,
-        activeSplitViewBox,
-        activeProgressBox,
-        activeModelBox,
-        activeChatContentBox,
-      ] = await Promise.all([
-        settings.boundingBox(),
-        splitView.boundingBox(),
-        progress.boundingBox(),
-        model.boundingBox(),
-        chatContent.boundingBox(),
-      ]);
-      expect(activeSettingsBox).not.toBeNull();
-      expect(activeSplitViewBox).not.toBeNull();
-      expect(activeProgressBox).not.toBeNull();
-      expect(activeModelBox).not.toBeNull();
-      expect(activeChatContentBox).not.toBeNull();
-      if (
-        !activeSettingsBox ||
-        !activeSplitViewBox ||
-        !activeProgressBox ||
-        !activeModelBox ||
-        !activeChatContentBox
-      ) {
-        throw new Error("expected chat content and composer controls to have layout boxes");
-      }
-      expect(activeProgressBox.x).toBeGreaterThanOrEqual(
-        activeSettingsBox.x + activeSettingsBox.width - 1,
-      );
-      expect(
-        activeProgressBox.x - (activeSettingsBox.x + activeSettingsBox.width),
-      ).toBeLessThanOrEqual(8);
-      expect(activeModelBox.x).toBeGreaterThanOrEqual(
-        activeProgressBox.x + activeProgressBox.width - 1,
-      );
-      expect(
-        Math.abs(
-          activeChatContentBox.x +
-            activeChatContentBox.width -
-            (activeSplitViewBox.x + activeSplitViewBox.width),
-        ),
-      ).toBeLessThanOrEqual(24);
-      expect(
-        Math.abs(
-          activeChatContentBox.y +
-            activeChatContentBox.height -
-            (activeSplitViewBox.y + activeSplitViewBox.height),
-        ),
-      ).toBeLessThanOrEqual(24);
-      expect(
-        Math.abs(
-          activeProgressBox.y +
-            activeProgressBox.height / 2 -
-            (activeSettingsBox.y + activeSettingsBox.height / 2),
-        ),
-      ).toBeLessThanOrEqual(2);
-      await expect.poll(() => progress.textContent()).toContain("Rosita is responding");
-      const stop = page.getByRole("button", { name: "Stop generating" });
-      await expect.poll(() => stop.isVisible()).toBe(true);
-      await stop.click();
-      const abortRequest = await gateway.waitForRequest("chat.abort");
-      expect(abortRequest.params).toMatchObject({
-        runId,
-        sessionKey: "main",
-      });
-      await expect.poll(() => stop.count()).toBe(0);
-
-      await textarea.fill("");
-      await expect
-        .poll(() => page.getByRole("button", { name: "Start voice input" }).isVisible())
-        .toBe(true);
-      await expect.poll(() => page.getByRole("button", { name: "Send message" }).count()).toBe(0);
-
-      await page.setViewportSize({ width: 393, height: 852 });
-      await expect.poll(() => camera.count()).toBe(0);
-      const [mobileAttachBox, mobileModelBox, mobileSettingsBox, mobileContextBox, mobileVoiceBox] =
-        await Promise.all([
-          attach.boundingBox(),
-          model.boundingBox(),
-          settings.boundingBox(),
-          contextUsage.boundingBox(),
-          voice.boundingBox(),
-        ]);
-      expect(mobileAttachBox).not.toBeNull();
-      expect(mobileModelBox).not.toBeNull();
-      expect(mobileSettingsBox).not.toBeNull();
-      expect(mobileContextBox).not.toBeNull();
-      expect(mobileVoiceBox).not.toBeNull();
-      if (
-        !mobileAttachBox ||
-        !mobileModelBox ||
-        !mobileSettingsBox ||
-        !mobileContextBox ||
-        !mobileVoiceBox
-      ) {
-        throw new Error("expected mobile composer controls to have layout boxes");
-      }
-      for (const control of [mobileModelBox, mobileSettingsBox, mobileContextBox]) {
-        expect(
-          Math.abs(
-            control.y + control.height / 2 - (mobileSettingsBox.y + mobileSettingsBox.height / 2),
-          ),
-        ).toBeLessThanOrEqual(2);
-      }
-      expect(mobileModelBox.x).toBeGreaterThanOrEqual(
-        mobileSettingsBox.x + mobileSettingsBox.width - 1,
-      );
-      expect(mobileAttachBox.x + mobileAttachBox.width).toBeLessThanOrEqual(mobileVoiceBox.x + 1);
-      await expect
-        .poll(async () => {
-          const [polledAttachBox, polledVoiceBox] = await Promise.all([
-            attach.boundingBox(),
-            voice.boundingBox(),
-          ]);
-          if (!polledAttachBox || !polledVoiceBox) {
-            return Number.POSITIVE_INFINITY;
-          }
-          return Math.abs(
-            polledAttachBox.y +
-              polledAttachBox.height / 2 -
-              (polledVoiceBox.y + polledVoiceBox.height / 2),
-          );
-        })
-        .toBeLessThanOrEqual(2);
-      await attach.click();
-      await expect.poll(() => takePhoto.isVisible()).toBe(true);
-      await expect
-        .poll(() => composerShell.getByRole("menuitem", { name: "Photo", exact: true }).isVisible())
-        .toBe(true);
-      await expect
-        .poll(() => composerShell.getByRole("menuitem", { name: "File", exact: true }).isVisible())
-        .toBe(true);
-      await page.keyboard.press("Escape");
-      await textarea.fill("Keep camera access in the attachment menu");
-      await expect.poll(() => camera.count()).toBe(0);
-      await expect
-        .poll(() => page.getByRole("button", { name: "Send message" }).isVisible())
-        .toBe(true);
-      await textarea.fill("");
-      await expect.poll(() => camera.count()).toBe(0);
-      await model.click();
-      const mobilePickerBox = await composer
-        .locator(".chat-controls__inline-select-menu--combined")
-        .boundingBox();
-      expect(mobilePickerBox).not.toBeNull();
-      if (!mobilePickerBox) {
-        throw new Error("expected mobile model picker to have a layout box");
-      }
-      expect(mobilePickerBox.x).toBeGreaterThanOrEqual(0);
-      expect(mobilePickerBox.x + mobilePickerBox.width).toBeLessThanOrEqual(393);
-      await model.click();
-      await settings.click();
-      await expect.poll(() => settingsDialog.isVisible()).toBe(true);
-      await settings.click();
-      await expect.poll(() => settingsDialog.isVisible()).toBe(false);
-    } finally {
-      await context.close();
-      await browser.close();
-    }
   });
 
-  it("refreshes the configured usable catalog after advertised chat metadata", async () => {
-    const browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      models: [
-        { id: "gpt-5.5", name: "GPT-5.5", provider: "openai", available: true },
+  it.each([
+    {
+      reason: "auth-failed",
+      blocked: true,
+      message: "Authentication failed. Review the provider credential or sign-in, then retry.",
+    },
+    { reason: "cooldown", blocked: false, message: null },
+  ] as const)(
+    "keeps $reason model availability honest in the composer and picker",
+    async ({ reason, blocked, message }) => {
+      await suite.withPage(
         {
-          id: "gpt-5.3-codex-spark",
-          name: "GPT-5.3 Codex Spark",
-          provider: "codex",
-          available: false,
+          viewport: { width: 1280, height: 900 },
         },
-      ],
-      methodResponses: {
-        "chat.startup": {
-          agentsList: {
-            agents: [{ id: "main", name: "OpenClaw" }],
-            defaultId: "main",
-            mainKey: "main",
-            scope: "agent",
-          },
-          messages: [],
-          sessionId: "control-ui-e2e-session",
-          thinkingLevel: null,
+        async ({ page }) => {
+          const gateway = await installMockGateway(page, {
+            models: [modelFixture({ available: false, unavailableReason: reason })],
+          });
+          await page.goto(`${suite.server.baseUrl}chat`);
+          await gateway.waitForRequest("sessions.messages.subscribe");
+          const textarea = page.locator(".agent-chat__composer-combobox textarea");
+          const sendButton = exactButton(page, "Send message");
+          await expect.poll(() => textarea.isDisabled()).toBe(false);
+          await textarea.fill("Send while availability recovers");
+          await expect.poll(() => sendButton.isDisabled()).toBe(blocked);
+          expect(await textarea.inputValue()).toBe("Send while availability recovers");
+          const setupBanner = page.locator(".agent-chat__disabled-banner");
+          await polledCount(page.locator(".agent-chat__composer-status-band")).toBe(0);
+          if (message) {
+            await polledText(setupBanner).toContain(message);
+            const setupAction = setupBanner.getByRole("button", { name: "Open Models" });
+            await polledVisible(setupAction).toBe(true);
+            expect(await gateway.getRequests("chat.send")).toHaveLength(0);
+          } else {
+            await sendButton.click();
+            const send = await gateway.waitForRequest("chat.send");
+            expect(send.params).toMatchObject({ message: "Send while availability recovers" });
+            const runId =
+              isRecord(send.params) && "idempotencyKey" in send.params
+                ? String(send.params.idempotencyKey)
+                : "";
+            await gateway.emitChatFinal({ runId, text: "The run succeeded." });
+            await polledCount(page.getByText("The run succeeded.")).toBeGreaterThan(0);
+          }
+          await page.locator('[data-chat-model-select="true"]').click();
+          const option = page.locator('[data-chat-model-option="openai/gpt-5.5"]');
+          await revealChatModelOption(page, "openai/gpt-5.5");
+          await polledVisible(option).toBe(true);
+          if (blocked) {
+            expect(await option.isDisabled()).toBe(true);
+            await page.locator("[data-chat-model-search]").fill("");
+            await page
+              .locator('[data-chat-model-auth-state] [data-chat-model-setup="true"]')
+              .click();
+            await page.waitForURL("**/settings/model-providers?provider=openai&connect=1");
+          } else {
+            expect(await option.isDisabled()).toBe(true);
+            expect(await page.locator(".chat-controls__model-menu").textContent()).not.toContain(
+              "Authentication failed",
+            );
+            expect(await option.textContent()).not.toContain("Sign-in needed");
+          }
         },
-        "chat.metadata": {
-          commands: [],
-          models: [
-            { id: "gpt-5.5", name: "GPT-5.5", provider: "openai", available: true },
-            {
-              id: "gpt-5.3-codex-spark",
-              name: "GPT-5.3 Codex Spark",
-              provider: "codex",
-              available: false,
-            },
-          ],
-        },
-        "sessions.list": {
-          count: 1,
-          defaults: {
-            contextTokens: 200_000,
-            model: "gpt-5.3-codex-spark",
-            modelProvider: "openai",
-          },
-          path: "",
-          sessions: [
-            {
-              contextTokens: 200_000,
-              displayName: "Main",
-              hasActiveRun: false,
-              key: "main",
-              kind: "direct",
-              label: "Main",
-              model: "gpt-5.5",
-              modelProvider: "openai",
-              status: "done",
-              totalTokens: 0,
-              updatedAt: Date.now(),
-            },
-          ],
-          ts: Date.now(),
-        },
-      },
-    });
-
-    try {
-      await page.goto(`${server.baseUrl}chat`);
-      await gateway.waitForRequest("chat.metadata");
-      expect(await gateway.getRequests("models.list")).toHaveLength(0);
-
-      const composer = page.locator(".agent-chat__input");
-      const providers = composer.locator("[data-chat-model-provider]");
-      await expect
-        .poll(async () => (await providers.allTextContents()).map((label) => label.trim()))
-        .toEqual(["OpenAI"]);
-      await expect
-        .poll(() => composer.locator('[data-chat-model-provider-group="openai"]').textContent())
-        .toContain("GPT-5.5");
-      await expect
-        .poll(() => composer.locator('[data-chat-model-provider-group="codex"]').count())
-        .toBe(0);
-      // The default model is advertised as unavailable, so the pinned default
-      // option must not be offered.
-      await expect.poll(() => composer.locator('[data-chat-model-option=""]').count()).toBe(0);
-    } finally {
-      await context.close();
-      await browser.close();
-    }
-  });
-
-  it("refreshes agent-scoped models when the pane switches sessions", async () => {
-    const browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      defaultAgentId: "work",
-      sessionKey: "agent:work:main",
-      methodResponses: {
-        "chat.metadata": {
-          cases: [
-            {
-              match: { agentId: "work" },
-              response: {
-                commands: [],
-                models: [
-                  {
-                    id: "work-model",
-                    name: "Work Model",
-                    provider: "openai",
-                    available: true,
-                  },
-                ],
-              },
-            },
-            {
-              match: { agentId: "other" },
-              response: {
-                commands: [],
-                models: [
-                  {
-                    id: "other-model",
-                    name: "Other Model",
-                    provider: "anthropic",
-                    available: true,
-                  },
-                ],
-              },
-            },
-          ],
-        },
-        "sessions.list": {
-          count: 2,
-          defaults: {
-            contextTokens: 200_000,
-            model: "other-model",
-            modelProvider: "anthropic",
-          },
-          path: "",
-          sessions: [
-            {
-              key: "agent:work:main",
-              kind: "direct",
-              model: "work-model",
-              modelProvider: "openai",
-              status: "done",
-              updatedAt: Date.now(),
-            },
-            {
-              key: "agent:other:main",
-              kind: "direct",
-              model: "other-model",
-              modelProvider: "anthropic",
-              status: "done",
-              updatedAt: Date.now(),
-            },
-          ],
-          ts: Date.now(),
-        },
-      },
-      models: [{ id: "work-model", name: "Work Model", provider: "openai", available: true }],
-    });
-
-    try {
-      await page.goto(`${server.baseUrl}chat?session=agent%3Awork%3Amain`);
-      await expect
-        .poll(async () => {
-          const requests = await gateway.getRequests("chat.metadata");
-          return requests.some(
-            (request) => (request.params as { agentId?: string } | undefined)?.agentId === "work",
-          );
-        })
-        .toBe(true);
-
-      const composer = page.locator(".agent-chat__input");
-      await expect
-        .poll(() => composer.locator('[data-chat-model-option="openai/work-model"]').count())
-        .toBe(1);
-
-      await page.locator("openclaw-chat-pane").evaluate((pane) => {
-        (pane as HTMLElement & { sessionKey: string }).sessionKey = "agent:other:main";
-      });
-
-      await expect
-        .poll(async () => {
-          const requests = await gateway.getRequests("chat.metadata");
-          return requests.some(
-            (request) => (request.params as { agentId?: string } | undefined)?.agentId === "other",
-          );
-        })
-        .toBe(true);
-      await expect
-        .poll(() => composer.locator('[data-chat-model-option="anthropic/other-model"]').count())
-        .toBe(1);
-      await expect
-        .poll(() => composer.locator('[data-chat-model-option="openai/work-model"]').count())
-        .toBe(0);
-    } finally {
-      await context.close();
-      await browser.close();
-    }
-  });
-
-  it("keeps startup models when the metadata refresh fails", async () => {
-    const browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      deferredMethods: ["chat.metadata"],
-      models: [{ id: "gpt-5.5", name: "GPT-5.5", provider: "openai", available: true }],
-    });
-
-    try {
-      await page.goto(`${server.baseUrl}chat`);
-      await gateway.waitForRequest("chat.metadata");
-      await gateway.rejectDeferred("chat.metadata", {
-        code: "UNAVAILABLE",
-        message: "metadata unavailable",
-      });
-      const composer = page.locator(".agent-chat__input");
-      await expect
-        .poll(() => composer.locator('[data-chat-model-provider-group="openai"]').textContent())
-        .toContain("GPT-5.5");
-      expect(await gateway.getRequests("models.list")).toHaveLength(0);
-    } finally {
-      await context.close();
-      await browser.close();
-    }
-  });
-
-  it("does not substitute default-agent models when scoped metadata fails", async () => {
-    const browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      deferredMethods: ["chat.startup", "chat.metadata"],
-      models: [{ id: "gpt-default", name: "GPT Default", provider: "openai", available: true }],
-    });
-
-    try {
-      await page.goto(`${server.baseUrl}chat?session=agent%3Amain%3Amain`);
-      await gateway.waitForRequest("chat.startup");
-      await page.locator("openclaw-chat-pane").evaluate((pane) => {
-        (pane as HTMLElement & { sessionKey: string }).sessionKey = "agent:work:main";
-      });
-      await expect
-        .poll(async () => {
-          const requests = await gateway.getRequests("chat.metadata");
-          return requests.some(
-            (request) => (request.params as { agentId?: string } | undefined)?.agentId === "work",
-          );
-        })
-        .toBe(true);
-      await gateway.rejectDeferred("chat.metadata", {
-        code: "UNAVAILABLE",
-        message: "metadata unavailable",
-      });
-      await gateway.resolveDeferred("chat.startup", {
-        agentsList: {
-          agents: [
-            { id: "main", name: "Main" },
-            { id: "work", name: "Work" },
-          ],
-          defaultId: "main",
-          mainKey: "main",
-          scope: "agent",
-        },
-        messages: [],
-        metadata: {
-          commands: [],
-          models: [{ id: "gpt-default", name: "GPT Default", provider: "openai", available: true }],
-        },
-        sessionId: "control-ui-e2e-session",
-        thinkingLevel: null,
-      });
-      await page.waitForTimeout(150);
-
-      const metadataRequests = await gateway.getRequests("chat.metadata");
-      expect(metadataRequests).toHaveLength(1);
-      expect((metadataRequests[0]?.params as { agentId?: string } | undefined)?.agentId).toBe(
-        "work",
       );
-      const composer = page.locator(".agent-chat__input");
-      await expect
-        .poll(async () =>
-          (await composer.locator("[data-chat-model-option]").allTextContents()).join(" "),
-        )
-        .not.toContain("GPT Default");
-      expect(await gateway.getRequests("models.list")).toHaveLength(0);
-    } finally {
-      await context.close();
-      await browser.close();
-    }
+    },
+  );
+
+  it("opens Models from an auth-refresh failure without repeating the composer warning", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const message =
+        "Your refresh token has already been used to generate a new access token. Please try signing in again.";
+      const gateway = await installMockGateway(page, {
+        sessions: [
+          {
+            key: "agent:main:main",
+            sessionId: "auth-failed-session",
+            status: "running",
+            hasActiveRun: true,
+            activeRunIds: ["auth-failed-run"],
+          },
+        ],
+        inFlightRun: { runId: "auth-failed-run", text: "" },
+        models: [modelFixture({ available: false, unavailableReason: "auth-failed" })],
+      });
+
+      await page.goto(`${suite.server.baseUrl}chat`);
+      await exactButton(page, "Stop").waitFor();
+      await gateway.emitGatewayEvent("chat", {
+        errorDetail: {
+          provider: "openai",
+          failoverReason: "refresh_token_reused",
+          providerRuntimeFailureKind: "auth_refresh",
+          providerErrorType: "invalid_request_error",
+          httpStatus: 401,
+        },
+        errorMessage: `⚠️ ${message}`,
+        runId: "auth-failed-run",
+        sessionKey: "main",
+        state: "error",
+      });
+      const notice = page.locator(".chat-error--reply");
+      await polledText(notice.locator(".app-toast__message")).toBe(
+        `${message}\n\nProvider: openai\nHTTP status: 401\nReason: refresh_token_reused\nType: invalid_request_error`,
+      );
+      const openModels = notice.getByRole("button", { name: "Open Models", exact: true });
+      await polledVisible(openModels).toBe(true);
+      expect(await notice.getByRole("button", { name: "Refresh", exact: true }).count()).toBe(0);
+      expect(await notice.locator("details, [aria-expanded]").count()).toBe(0);
+      await polledCount(page.locator(".agent-chat__composer-status-band")).toBe(0);
+      const textarea = page.locator(".agent-chat__input textarea");
+      await expect.poll(() => textarea.isDisabled()).toBe(false);
+      await textarea.fill("Try the message again.");
+      await expect.poll(() => exactButton(page, "Send message").isDisabled()).toBe(true);
+      expect(await textarea.inputValue()).toBe("Try the message again.");
+      expect(await gateway.getRequests("chat.send")).toHaveLength(0);
+      await openModels.click();
+      await page.waitForURL("**/settings/model-providers?provider=openai");
+      expect(await gateway.getRequests("chat.send")).toHaveLength(0);
+    });
   });
 
-  it("does not request unscoped models when chat metadata is unavailable", async () => {
-    const browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
-    const gateway = await installMockGateway(page, {
-      models: [{ id: "gpt-default", name: "GPT Default", provider: "openai", available: true }],
-      methodResponses: {
-        connect: {
-          auth: {
-            deviceToken: "e2e-device-token",
-            role: "operator",
-            scopes: [
-              "operator.admin",
-              "operator.read",
-              "operator.write",
-              "operator.approvals",
-              "operator.pairing",
-            ],
-          },
-          features: { events: [], methods: ["chat.startup"] },
-          protocol: 4,
-          server: { connId: "control-ui-e2e", version: "e2e" },
-          snapshot: {
-            sessionDefaults: {
-              defaultAgentId: "main",
-              mainKey: "main",
-              mainSessionKey: "agent:work:main",
-              scope: "agent",
-            },
-          },
-          type: "hello-ok",
-        },
-        "chat.startup": {
-          agentsList: {
-            agents: [{ id: "work", name: "Work" }],
-            defaultId: "main",
-            mainKey: "agent:work:main",
-            scope: "agent",
-          },
-          messages: [],
-          sessionId: "control-ui-e2e-session",
-          thinkingLevel: null,
-        },
-      },
-    });
-
-    try {
-      await page.goto(`${server.baseUrl}chat?session=agent%3Awork%3Amain`);
-      await expect.poll(async () => (await gateway.getRequests("chat.startup")).length).toBe(1);
+  it("keeps the model picker beside the microphone while the catalog is pending", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const gateway = await installMockGateway(page, {
+        subscriptionInitialHistory: false,
+        deferredMethods: ["chat.startup", "models.list"],
+      });
+      await page.goto(`${suite.server.baseUrl}chat`);
+      await gateway.waitForRequest("chat.startup");
 
       const composer = page.locator(".agent-chat__input");
-      await expect
-        .poll(async () =>
-          (await composer.locator("[data-chat-model-option]").allTextContents()).join(" "),
-        )
-        .not.toContain("GPT Default");
-      expect(await gateway.getRequests("chat.metadata")).toHaveLength(0);
-      expect(await gateway.getRequests("models.list")).toHaveLength(0);
-    } finally {
-      await context.close();
-      await browser.close();
-    }
+      const model = composer.locator('[data-chat-model-select="true"]');
+      const voice = page.getByRole("button", { name: "Dictation" });
+      await polledAttribute(model, "aria-busy").toBe("false");
+      await polledVisible(voice).toBe(true);
+
+      const measureGap = async () => {
+        const [modelBox, voiceBox] = await Promise.all([model.boundingBox(), voice.boundingBox()]);
+        return modelBox && voiceBox ? voiceBox.x - right(modelBox) : null;
+      };
+      await expect.poll(measureGap).toBeGreaterThanOrEqual(0);
+      await expect.poll(measureGap).toBeLessThanOrEqual(16);
+    });
+  });
+
+  it("keeps mobile picker panels reachable with an attachment-expanded composer", async () => {
+    await suite.withPage({ viewport: { width: 393, height: 852 } }, async ({ page }) => {
+      const gateway = await installMockGateway(page);
+      await page.goto(`${suite.server.baseUrl}chat`);
+      await gateway.waitForRequest("sessions.messages.subscribe");
+
+      const composer = page.locator(".agent-chat__input");
+      await composer.waitFor({ state: "visible" });
+      await composer.locator(".agent-chat__file-input").setInputFiles({
+        name: "mobile-composer-proof.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("mobile composer attachment"),
+      });
+      await composer.locator(".chat-attachments-preview").waitFor({ state: "visible" });
+      await composer.locator("textarea").click();
+      for (const [kind, trigger] of [
+        ["model", '[data-chat-model-select="true"]'],
+        ["effort", '[data-chat-thinking-select="true"]'],
+      ] as const) {
+        const menu = `.chat-controls__${kind}-menu`;
+        const popup = composer.locator(`.chat-controls__${kind}-picker > [data-anchored-overlay]`);
+        const visibleTrigger = composer.locator(trigger);
+        await polledVisible(visibleTrigger).toBe(true);
+        await visibleTrigger.click();
+        // The popup scales while opening; measure its settled viewport bounds.
+        await waitForControlUiProofSurface(popup, [page.locator(menu)]);
+        const [composerBox, footerBox, menuBox, triggerBox] = await Promise.all([
+          layoutBox(composer),
+          layoutBox(composer.locator(".agent-chat__composer-footer")),
+          layoutBox(page.locator(menu)),
+          layoutBox(visibleTrigger),
+        ]);
+        expect(menuBox.y).toBeGreaterThanOrEqual(0);
+        expect(bottom(menuBox)).toBeLessThanOrEqual(853);
+        if (kind === "model") {
+          expect(menuBox.x).toBeGreaterThanOrEqual(0);
+          expect(right(menuBox)).toBeLessThanOrEqual(394);
+        } else {
+          // The effort menu remains anchored above the composer.
+          expect(menuBox.x).toBeCloseTo(16, 0);
+          expect(right(menuBox)).toBeCloseTo(393 - 16, 0);
+          expect(menuBox.width).toBeCloseTo(393 - 2 * 16, 0);
+          expect(bottom(menuBox)).toBeLessThanOrEqual(composerBox.y + 1);
+        }
+        expect(bottom(triggerBox)).toBeLessThanOrEqual(853);
+        expect(bottom(footerBox)).toBeLessThanOrEqual(853);
+        await page.keyboard.press("Escape");
+      }
+      const effort = composer.locator('[data-chat-thinking-select="true"]');
+      await effort.press("Enter");
+      await polledVisible(composer.locator(".chat-controls__effort-menu")).toBe(true);
+      await effort.press("Tab");
+      const focusedEffortControl = composer.locator(
+        "[data-chat-thinking-slider]:not([disabled]), [data-chat-speed-option]:not([disabled])",
+      );
+      await polledFocus(focusedEffortControl.first()).toBe(true);
+      await page.keyboard.press("Escape");
+      await polledFocus(effort).toBe(true);
+
+      await page.setViewportSize({ width: 390, height: 900 });
+      await composer.locator('[data-chat-model-select="true"]').click();
+      const modelMenu = composer.locator(".chat-controls__model-menu");
+      const search = modelMenu.locator("[data-chat-model-search]");
+      const result = modelMenu.locator('[data-chat-model-option="openai/gpt-5.5"]').first();
+      // A mobile keyboard reduces and may pan the visual viewport without resizing layout.
+      for (const offsetTop of [0, 48, 520]) {
+        await page.evaluate((offset) => {
+          for (const [key, value] of Object.entries({ height: 380, offsetTop: offset })) {
+            Object.defineProperty(window.visualViewport!, key, { configurable: true, value });
+          }
+          window.visualViewport!.dispatchEvent(new Event("resize"));
+          window.visualViewport!.dispatchEvent(new Event("scroll"));
+        }, offsetTop);
+        await search.fill("gpt-5.5");
+        await waitForControlUiProofSurface(modelMenu, [search, result]);
+        await expect
+          .poll(async () => {
+            const boxes = await Promise.all([search.boundingBox(), result.boundingBox()]);
+            return boxes.every(
+              (box) => box && box.y >= offsetTop && bottom(box) <= offsetTop + 380,
+            );
+          })
+          .toBe(true);
+      }
+      await result.click();
+      await polledVisible(modelMenu).toBe(false);
+    });
+  });
+
+  it("keeps the microphone picker aligned during hover and keyboard focus", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const gateway = await installMockGateway(page);
+      await page.goto(suite.server.baseUrl + "chat");
+      await gateway.waitForRequest("sessions.messages.subscribe");
+      const textarea = page.locator(".agent-chat__input textarea");
+      const voice = page.getByRole("button", { name: "Dictation" });
+      const microphonePicker = page.getByRole("button", { name: "Microphone input" });
+      const microphonePickerShell = page.locator(".chat-talk-input-picker");
+      const shellWidth = () =>
+        microphonePickerShell.evaluate((node) => node.getBoundingClientRect().width);
+      await polledVisible(voice).toBe(true);
+      const pickerWidth = () =>
+        microphonePicker.evaluate((node) => node.getBoundingClientRect().width);
+      await expect.poll(pickerWidth).toBe(0);
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      // Probe the actual hover transition inside its delay, independent of
+      // browser round trips that can outlast the dwell time on a loaded host.
+      const hoverDelay = await microphonePickerShell.evaluateHandle((node) => ({
+        proof: new Promise<{ delay: number; width: number }>((resolve, reject) => {
+          const onTransition = (event: Event) => {
+            if (
+              !(event instanceof TransitionEvent) ||
+              event.target !== node ||
+              event.propertyName !== "width"
+            ) {
+              return;
+            }
+            node.removeEventListener("transitionrun", onTransition);
+            const transition = node
+              .getAnimations()
+              .find(
+                (animation) =>
+                  animation instanceof CSSTransition && animation.transitionProperty === "width",
+              );
+            if (!transition?.effect) {
+              reject(new Error("Missing microphone width transition"));
+              return;
+            }
+            transition.pause();
+            const delay = transition.effect.getTiming().delay ?? 0;
+            transition.currentTime = delay / 2;
+            const width = node.getBoundingClientRect().width;
+            transition.play();
+            resolve({ delay, width });
+          };
+          node.addEventListener("transitionrun", onTransition);
+        }),
+      }));
+      await voice.hover();
+      const dwell = await hoverDelay.evaluate(({ proof }) => proof);
+      await hoverDelay.dispose();
+      expect(dwell.delay).toBeGreaterThan(0);
+      expect(dwell.width).toBe(0);
+      await expect.poll(pickerWidth).toBeGreaterThanOrEqual(27.5);
+      const [voiceOnHover, pickerOnHover] = await Promise.all([
+        voice.boundingBox(),
+        microphonePicker.boundingBox(),
+      ]);
+      expect(voiceOnHover).not.toBeNull();
+      expect(pickerOnHover).not.toBeNull();
+      expect(
+        Math.abs((voiceOnHover?.x ?? 0) - ((pickerOnHover?.x ?? 0) + (pickerOnHover?.width ?? 0))),
+      ).toBeLessThanOrEqual(0.5);
+      await page.mouse.move(0, 0);
+      await expect.poll(pickerWidth).toBe(0);
+      await voice.hover();
+      await voice.press("Tab");
+      await polledFocus(microphonePicker).toBe(true);
+      await expect.poll(pickerWidth).toBeGreaterThanOrEqual(27.5);
+      await textarea.click();
+      await expect.poll(pickerWidth).toBe(0);
+      await gateway.setOnline(false);
+      await expect.poll(() => voice.isDisabled()).toBe(true);
+      await page.mouse.move(0, 0);
+      await polledCount(page.locator(".tooltip-surface[popover]:popover-open")).toBe(0);
+      await expect.poll(shellWidth).toBe(0);
+
+      await voice.hover();
+      // Assert the settled hover reveal, including its delayed CSS transitions.
+      await microphonePickerShell.evaluate((node) => {
+        for (const animation of node.getAnimations({ subtree: true })) {
+          animation.finish();
+        }
+      });
+      await expect.poll(shellWidth).toBe(0);
+      await polledVisible(microphonePicker).toBe(false);
+    });
   });
 });

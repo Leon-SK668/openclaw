@@ -1,110 +1,74 @@
 /* @vitest-environment jsdom */
 
-import { render } from "lit";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/index.ts";
-import type { ActivityEntry, ActivityStatus } from "./tool-activity.ts";
-import { renderActivity } from "./view.ts";
+import { renderCurrentWork } from "./current-work-view.tsx";
+import { sessionActivityListing } from "./session-activity-controller.test-support.ts";
+import { mountSolid } from "./session-activity-view.test-harness.ts";
 
-type ActivityProps = Parameters<typeof renderActivity>[0];
-
-function createEntry(overrides: Partial<ActivityEntry> = {}): ActivityEntry {
-  return {
-    id: "run-1:tool-1",
-    toolCallId: "tool-1",
-    runId: "run-1",
-    sessionKey: "main",
-    toolName: "exec",
-    status: "running",
-    startedAt: 1_000,
-    updatedAt: 120_900,
-    durationMs: 119_900,
-    outputPreview: "ok",
-    outputTruncated: false,
-    summary: "exec running; 0 arguments hidden",
-    hiddenArgumentCount: 0,
-    ...overrides,
-  };
+function renderWork(
+  container: HTMLElement,
+  sessions: NonNullable<Parameters<typeof renderCurrentWork>[0]["result"]>["sessions"],
+  { connected = true, loading = false }: { connected?: boolean; loading?: boolean } = {},
+) {
+  mountSolid(renderCurrentWork)(
+    {
+      basePath: "/control",
+      fallbackAgentId: "main",
+      mainKey: "main",
+      globalScope: false,
+      navigate: vi.fn(),
+      connected,
+      loading,
+      incomplete: false,
+      onRetry: vi.fn(),
+      result: sessionActivityListing(sessions),
+    },
+    container,
+  );
 }
 
-function createProps(overrides: Partial<ActivityProps> = {}): ActivityProps {
-  const statusFilters: Record<ActivityStatus, boolean> = {
-    running: true,
-    done: true,
-    error: true,
-  };
-  return {
-    entries: [createEntry()],
-    filterText: "",
-    statusFilters,
-    toolFilter: "",
-    expandedIds: new Set<string>(),
-    autoFollow: true,
-    onFilterTextChange: vi.fn(),
-    onToolFilterChange: vi.fn(),
-    onStatusToggle: vi.fn(),
-    onToggleAutoFollow: vi.fn(),
-    onClear: vi.fn(),
-    onExpandAll: vi.fn(),
-    onCollapseAll: vi.fn(),
-    onEntryToggle: vi.fn(),
-    onScroll: vi.fn(),
-    ...overrides,
-  };
-}
+let container: HTMLDivElement;
+beforeEach(async () => {
+  await i18n.setLocale("en");
+  container = document.createElement("div");
+  document.body.replaceChildren(container);
+});
 
-describe("renderActivity", () => {
-  beforeEach(() => {
-    document.body.innerHTML = "";
-  });
+it("keeps raw global status visible without linking to another session outside global scope", async () => {
+  renderWork(container, [
+    {
+      key: "global",
+      agentId: "work",
+      kind: "global",
+      label: "Existing global work",
+    },
+    {
+      key: "agent:work:global",
+      agentId: "work",
+      kind: "direct",
+    },
+  ]);
+  const raw = container.querySelector('[data-session-key="global"]');
+  expect(raw?.textContent).toContain("Existing global work");
+  expect(raw?.tagName).toBe("DIV");
+  expect(raw?.hasAttribute("href")).toBe(false);
+  expect(
+    container.querySelector('a[data-session-key="agent:work:global"]')?.getAttribute("href"),
+  ).toBe("/control/chat/work/~key/global");
+});
 
-  it("renders the summary from localized labels", async () => {
-    await i18n.setLocale("de");
-    const container = document.createElement("div");
-    document.body.append(container);
+it("shows a normal empty snapshot during refresh", () => {
+  renderWork(container, [], { loading: true });
+  expect(container.querySelector('[role="status"]')?.textContent).toContain("No active sessions.");
+  expect(container.querySelector("section")?.getAttribute("aria-busy")).toBe("true");
+});
 
-    render(renderActivity(createProps()), container);
-
-    expect(container.querySelector(".activity-entry__text")?.textContent?.trim()).toBe(
-      "0 Argumente ausgeblendet",
-    );
-  });
-
-  it("exposes the activity stream as a named list", async () => {
-    await i18n.setLocale("en");
-    const container = document.createElement("div");
-    document.body.append(container);
-
-    render(renderActivity(createProps()), container);
-
-    const stream = container.querySelector(".activity-stream");
-    expect(stream?.getAttribute("role")).toBe("list");
-    expect(stream?.getAttribute("aria-label")).toBe("Tool activity entries");
-    expect(container.querySelector(".activity-entry")?.getAttribute("role")).toBe("listitem");
-  });
-
-  it("lets the route shell own the page heading", async () => {
-    await i18n.setLocale("en");
-    const container = document.createElement("div");
-    document.body.append(container);
-
-    render(renderActivity(createProps()), container);
-
-    expect(container.querySelector(".activity-page__title")).toBeNull();
-    expect(container.querySelector(".activity-page__subtitle")).toBeNull();
-    expect(container.querySelector(".activity-toolbar__count")?.textContent?.trim()).toBe("1 of 1");
-  });
-
-  it("normalizes rounded minute durations that would otherwise show 60 seconds", async () => {
-    await i18n.setLocale("en");
-    const container = document.createElement("div");
-    document.body.append(container);
-
-    render(renderActivity(createProps()), container);
-
-    const meta = Array.from(container.querySelectorAll(".activity-entry__meta span")).map(
-      (element) => element.textContent?.trim(),
-    );
-    expect(meta).toContain("2m 0s");
-  });
+it("explains the Gateway prerequisite without offering a connection button", () => {
+  renderWork(container, [], { connected: false });
+  const feedback = container.querySelector('[role="status"]');
+  expect(feedback?.textContent).toBe(
+    "OpenClaw needs a Gateway connection to check for active sessions.",
+  );
+  expect(feedback?.querySelector("button")).toBeNull();
 });

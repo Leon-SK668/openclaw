@@ -1,296 +1,171 @@
-import crypto from "node:crypto";
-import { describe, expect, it } from "vitest";
-import { publicKeyRawBase64UrlFromEd25519Pem } from "../infra/ed25519-signature.js";
+import assert from "node:assert/strict";
+import { beforeEach, expect, it } from "vitest";
 import {
-  OFFICIAL_EXTERNAL_PLUGIN_CATALOG_FEED_PAYLOAD_TYPE,
-  createOfficialExternalPluginCatalogEnvelopePayload,
-  createOfficialExternalPluginCatalogEnvelopeSigningInput,
-  verifyOfficialExternalPluginCatalogSignedEnvelope,
-  type OfficialExternalPluginCatalogSignedEnvelope,
-} from "./official-external-plugin-catalog-envelope.js";
-import type { OfficialExternalPluginCatalogFeed } from "./official-external-plugin-catalog.js";
+  createSigningKey,
+  signCatalogEnvelope,
+  legacyCatalogEnvelope,
+} from "./official-external-catalog-signing.test-support.js";
+import { verifyOfficialExternalPluginCatalogSignedEnvelope } from "./official-external-plugin-catalog-envelope.js";
+import type { OfficialExternalPluginCatalogFeed } from "./official-external-plugin-catalog.types.js";
 
-function fixtureFeed(): OfficialExternalPluginCatalogFeed {
-  return {
-    schemaVersion: 2,
-    id: "clawhub-official",
-    generatedAt: "2026-06-30T00:00:00.000Z",
-    sequence: 42,
-    entries: [
-      {
-        type: "plugin",
-        id: "@openclaw/signed-feed-proof",
-        title: "Signed Feed Proof",
-        state: "available",
-        publisher: { id: "openclaw", trust: "official" },
-      },
-    ],
-  };
+type SigningKey = ReturnType<typeof createSigningKey>;
+
+const feed: OfficialExternalPluginCatalogFeed = {
+  schemaVersion: 2,
+  id: "clawhub-official",
+  generatedAt: "2026-06-30T00:00:00.000Z",
+  sequence: 42,
+  entries: [],
+};
+
+function expectVerification(
+  envelope: unknown,
+  expected: object | string,
+  keys: SigningKey[] = [key],
+  options: { threshold?: number; allowLegacyBetaEnvelope?: boolean } = {},
+) {
+  expect(
+    verifyOfficialExternalPluginCatalogSignedEnvelope(envelope, {
+      trustedKeys: keys.map((key) => ({
+        keyId: key.keyId,
+        publicKey: key.publicKey.export({ type: "spki", format: "pem" }),
+      })),
+      ...options,
+    }),
+  ).toMatchObject(typeof expected === "string" ? { ok: false, error: expected } : expected);
 }
 
-function signedEnvelope(params?: {
-  feed?: OfficialExternalPluginCatalogFeed;
-  payload?: string;
-  payloadType?: string;
-  keyId?: string;
-  privateKeyPem?: string;
-}): {
-  envelope: OfficialExternalPluginCatalogSignedEnvelope;
-  publicKeyPem: string;
-  rawPublicKey: string;
-} {
-  const { publicKey, privateKey } =
-    params?.privateKeyPem === undefined
-      ? crypto.generateKeyPairSync("ed25519", {
-          publicKeyEncoding: { type: "spki", format: "pem" },
-          privateKeyEncoding: { type: "pkcs8", format: "pem" },
-        })
-      : {
-          publicKey: crypto
-            .createPublicKey(params.privateKeyPem)
-            .export({ type: "spki", format: "pem" }) as string,
-          privateKey: params.privateKeyPem,
-        };
-  const payloadType = params?.payloadType ?? OFFICIAL_EXTERNAL_PLUGIN_CATALOG_FEED_PAYLOAD_TYPE;
-  const payload =
-    params?.payload ??
-    createOfficialExternalPluginCatalogEnvelopePayload(params?.feed ?? fixtureFeed());
-  const payloadBytes = Buffer.from(payload, "base64");
-  const signingInput = createOfficialExternalPluginCatalogEnvelopeSigningInput({
-    payloadType,
-    payloadBytes,
-  });
-  const signature = crypto
-    .sign(null, signingInput, crypto.createPrivateKey(privateKey))
-    .toString("base64url");
-  return {
-    envelope: {
-      schemaVersion: 1,
-      payloadType,
-      payload,
-      signatures: [
-        {
-          keyId: params?.keyId ?? "clawhub-root-2026",
-          algorithm: "ed25519",
-          signature,
-        },
-      ],
+const sign = (keys = [key], body: unknown = feed, type?: string) =>
+  signCatalogEnvelope(body, keys, type);
+
+let key: SigningKey;
+let envelope: ReturnType<typeof sign>;
+beforeEach(() => {
+  key = createSigningKey("catalog-root");
+  envelope = sign();
+});
+
+const trustedFirst = createSigningKey("trusted-first");
+const trustedSecond = createSigningKey("trusted-second");
+const untrusted = createSigningKey("untrusted");
+const signingKeys = [trustedFirst, trustedSecond, untrusted];
+const signerOrders: SigningKey[][] = [];
+for (const first of signingKeys) {
+  signerOrders.push([first]);
+  for (const second of signingKeys) {
+    if (first === second) {
+      continue;
+    }
+    signerOrders.push([first, second]);
+    const third = signingKeys.find((candidate) => candidate !== first && candidate !== second);
+    assert(third);
+    signerOrders.push([first, second, third]);
+  }
+}
+
+it.each(
+  signerOrders.flatMap((signers) =>
+    [1, 2].map((threshold) => ({
+      signers,
+      threshold,
+      order: signers.map(({ keyId }) => keyId).join(","),
+    })),
+  ),
+)("verifies standard DSSE signers $order at threshold $threshold", ({ signers, threshold }) => {
+  const signed = sign(signers);
+  const result = verifyOfficialExternalPluginCatalogSignedEnvelope(
+    {
+      ...signed,
+      extension: { publisher: "fixture" },
+      signatures: signed.signatures.map(({ keyid, sig }) => ({ keyid, sig, extension: "ignored" })),
     },
-    publicKeyPem: publicKey,
-    rawPublicKey: publicKeyRawBase64UrlFromEd25519Pem(publicKey),
+    {
+      trustedKeys: [trustedFirst, trustedSecond].map(({ keyId, publicKey }) => ({
+        keyId,
+        publicKey: publicKey.export({ type: "spki", format: "pem" }),
+      })),
+      threshold,
+    },
+  );
+  const trusted = signers.filter((signer) => signer !== untrusted);
+  if (trusted.length < threshold) {
+    expect(result).toMatchObject({
+      ok: false,
+      error: trusted.length === 0 ? "missing-trust-key" : "invalid-signature",
+    });
+    return;
+  }
+  expect(result).toEqual({
+    ok: true,
+    feed,
+    signedBy: trusted[0]!.keyId,
+    ...(threshold > 1
+      ? {
+          signedByKeyIds: trusted.slice(0, threshold).map(({ keyId }) => keyId),
+          signatureCount: threshold,
+          threshold,
+        }
+      : {}),
+  });
+});
+
+it("does not count duplicate trusted key material toward a signature threshold", () => {
+  const first = createSigningKey("first");
+  const duplicate = { ...first, keyId: "duplicate-material" };
+  expectVerification(sign([first, duplicate]), "invalid-signature", [first, duplicate], {
+    threshold: 2,
+  });
+});
+
+it("rejects payload bytes changed after signing", () => {
+  envelope.payload = Buffer.from(JSON.stringify({ ...feed, sequence: 43 }), "utf8").toString(
+    "base64url",
+  );
+  expectVerification(envelope, "invalid-signature");
+});
+
+it("distinguishes unknown keys from invalid trusted signatures", () => {
+  const signer = createSigningKey("signer");
+  const other = createSigningKey("other");
+  const signed = sign([signer]);
+  expectVerification(signed, "missing-trust-key", [other]);
+  expectVerification(signed, "invalid-signature", [{ ...other, keyId: signer.keyId }]);
+});
+
+it.each([
+  ["duplicate keys", () => [envelope.signatures[0], envelope.signatures[0]]],
+  [
+    "excess signatures",
+    () => Array.from({ length: 17 }, (_, i) => ({ ...envelope.signatures[0], keyid: `key-${i}` })),
+  ],
+  ["missing key id", () => [{ sig: envelope.signatures[0]!.sig }]],
+  ["empty signatures", () => []],
+] as const)("rejects %s before verification", (_name, signatures) => {
+  expectVerification({ ...envelope, signatures: signatures() }, "invalid-envelope");
+});
+
+it("rejects unsupported payload types and signed invalid feeds", () => {
+  expectVerification(sign(undefined, feed, "example.unsupported"), "unsupported-payload");
+  expectVerification(sign(undefined, { entries: [] }), {
+    ok: false,
+    error: "invalid-payload",
+    authenticatedPayload: { entries: [] },
+  });
+});
+
+it("accepts beta legacy field names only for persisted snapshots", () => {
+  const signature = envelope.signatures[0];
+  assert(signature);
+  const legacyEnvelope = legacyCatalogEnvelope(envelope);
+  expectVerification(legacyEnvelope, "invalid-envelope");
+  expectVerification(legacyEnvelope, { ok: true, signedBy: key.keyId }, [key], {
+    allowLegacyBetaEnvelope: true,
+  });
+  const mixedEnvelope = {
+    ...envelope,
+    schemaVersion: 1,
+    signatures: [signature, legacyEnvelope.signatures[0]],
   };
-}
-
-describe("official external plugin catalog signed envelopes", () => {
-  it("uses DSSE pre-authentication encoding for signature input", () => {
-    expect(
-      createOfficialExternalPluginCatalogEnvelopeSigningInput({
-        payloadType: OFFICIAL_EXTERNAL_PLUGIN_CATALOG_FEED_PAYLOAD_TYPE,
-        payloadBytes: Buffer.from("abc", "utf8"),
-      }).toString("utf8"),
-    ).toBe("DSSEv1 49 openclaw.official-external-plugin-catalog-feed.v1 3 abc");
-  });
-
-  it("verifies a signed ClawHub feed envelope with a trusted PEM key", () => {
-    const { envelope, publicKeyPem } = signedEnvelope();
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(envelope, {
-      trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-    });
-
-    expect(result).toEqual({
-      ok: true,
-      signedBy: "clawhub-root-2026",
-      feed: fixtureFeed(),
-    });
-  });
-
-  it("verifies signatures over decoded payload bytes across base64 encodings", () => {
-    const feedBytes = Buffer.from(JSON.stringify(fixtureFeed()), "utf8");
-    const urlSafePayload = feedBytes.toString("base64url");
-    const standardPayload = feedBytes.toString("base64");
-    const { envelope, publicKeyPem } = signedEnvelope({ payload: urlSafePayload });
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(
-      {
-        ...envelope,
-        payload: standardPayload,
-      },
-      {
-        trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-      },
-    );
-
-    expect(result).toEqual({
-      ok: true,
-      signedBy: "clawhub-root-2026",
-      feed: fixtureFeed(),
-    });
-  });
-
-  it("verifies a signed ClawHub feed envelope with a trusted raw base64url key", () => {
-    const { envelope, rawPublicKey } = signedEnvelope();
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(envelope, {
-      trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: rawPublicKey }],
-    });
-
-    expect(result.ok).toBe(true);
-  });
-
-  it("rejects payload bytes changed after signing", () => {
-    const { envelope, publicKeyPem } = signedEnvelope();
-    const tamperedFeed = { ...fixtureFeed(), sequence: 43 };
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(
-      {
-        ...envelope,
-        payload: createOfficialExternalPluginCatalogEnvelopePayload(tamperedFeed),
-      },
-      {
-        trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-      },
-    );
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "invalid-signature",
-    });
-  });
-
-  it("rejects signatures made by an untrusted key id", () => {
-    const { envelope, publicKeyPem } = signedEnvelope({ keyId: "unknown-key" });
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(envelope, {
-      trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-    });
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "missing-trust-key",
-    });
-  });
-
-  it("rejects signatures made by the wrong trusted key", () => {
-    const { envelope } = signedEnvelope();
-    const { publicKeyPem: wrongPublicKey } = signedEnvelope();
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(envelope, {
-      trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: wrongPublicKey }],
-    });
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "invalid-signature",
-    });
-  });
-
-  it("rejects duplicate key ids before signature verification", () => {
-    const { envelope, publicKeyPem } = signedEnvelope();
-    const [signature] = envelope.signatures ?? [];
-    expect(signature).toBeDefined();
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(
-      {
-        ...envelope,
-        signatures: [signature!, signature!],
-      },
-      {
-        trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-      },
-    );
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "invalid-envelope",
-    });
-  });
-
-  it("rejects excessive signature entries before signature verification", () => {
-    const { envelope, publicKeyPem } = signedEnvelope();
-    const [signature] = envelope.signatures ?? [];
-    expect(signature).toBeDefined();
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(
-      {
-        ...envelope,
-        signatures: Array.from({ length: 17 }, (_, index) => ({
-          ...signature!,
-          keyId: `key-${index}`,
-        })),
-      },
-      {
-        trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-      },
-    );
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "invalid-envelope",
-    });
-  });
-
-  it("rejects excessive raw signature entries before filtering malformed entries", () => {
-    const { envelope, publicKeyPem } = signedEnvelope();
-    const [signature] = envelope.signatures ?? [];
-    expect(signature).toBeDefined();
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(
-      {
-        ...envelope,
-        signatures: [
-          ...Array.from({ length: 16 }, () => ({
-            algorithm: "ed25519",
-          })),
-          signature!,
-        ],
-      },
-      {
-        trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-      },
-    );
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "invalid-envelope",
-    });
-  });
-
-  it("rejects unsupported payload types before trusting the payload", () => {
-    const { envelope, publicKeyPem } = signedEnvelope({
-      payloadType: "openclaw.other-feed.v1",
-    });
-
-    const result = verifyOfficialExternalPluginCatalogSignedEnvelope(envelope, {
-      trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: publicKeyPem }],
-    });
-
-    expect(result).toMatchObject({
-      ok: false,
-      error: "unsupported-payload",
-    });
-  });
-
-  it("rejects malformed envelopes and invalid feed payloads", () => {
-    expect(
-      verifyOfficialExternalPluginCatalogSignedEnvelope(
-        { schemaVersion: 1, payloadType: OFFICIAL_EXTERNAL_PLUGIN_CATALOG_FEED_PAYLOAD_TYPE },
-        { trustedKeys: [] },
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: "invalid-envelope",
-    });
-
-    const malformedPayload = signedEnvelope({
-      payload: Buffer.from(JSON.stringify({ schemaVersion: 99 }), "utf8").toString("base64url"),
-    });
-    expect(
-      verifyOfficialExternalPluginCatalogSignedEnvelope(malformedPayload.envelope, {
-        trustedKeys: [{ keyId: "clawhub-root-2026", publicKey: malformedPayload.publicKeyPem }],
-      }),
-    ).toMatchObject({
-      ok: false,
-      error: "invalid-payload",
-    });
-  });
+  expectVerification(mixedEnvelope, "invalid-envelope");
+  expectVerification(mixedEnvelope, "invalid-envelope", [key], { allowLegacyBetaEnvelope: true });
 });

@@ -1,9 +1,9 @@
-// Prunes superseded silent device pairings after a fresh silent auto-approval.
 import {
   pruneSupersededSilentPairedDevices,
   type PrunedSupersededPairedDevice,
 } from "../infra/device-pairing.js";
-import { removePairedNode } from "../infra/node-pairing.js";
+import { reconcileRevokedDeviceWorker } from "./device-worker-revocation.js";
+import { clearRemovedNodeRuntimeState } from "./node-runtime-state.js";
 import type { GatewayRequestContext } from "./server-methods/types.js";
 
 type PruneContext = Pick<
@@ -12,8 +12,11 @@ type PruneContext = Pick<
   | "hasConnectedClientsForDevice"
   | "invalidateClientsForDevice"
   | "disconnectClientsForDevice"
+  | "workerEnvironmentService"
+  | "workerPlacementDispatchService"
 > & {
-  logGateway: Pick<GatewayRequestContext["logGateway"], "info">;
+  logGateway: Pick<GatewayRequestContext["logGateway"], "info" | "warn">;
+  nodeRegistry: Pick<GatewayRequestContext["nodeRegistry"], "updateSurface">;
 };
 
 /**
@@ -24,29 +27,31 @@ type PruneContext = Pick<
  */
 export async function pruneSupersededSilentPairingsAfterApproval(params: {
   deviceId: string;
+  connectedDeviceIds: readonly string[];
   context: PruneContext;
-  baseDir?: string;
-  nowMs?: number;
 }): Promise<PrunedSupersededPairedDevice[]> {
   const { context } = params;
   const pruned = await pruneSupersededSilentPairedDevices({
     deviceId: params.deviceId,
-    baseDir: params.baseDir,
-    nowMs: params.nowMs,
+    protectedDeviceIds: params.connectedDeviceIds,
     isDeviceConnected: (deviceId) => context.hasConnectedClientsForDevice?.(deviceId) ?? false,
   });
+  // The whole batch is already deleted. Retire every retained authority before
+  // worker cleanup can yield or fail on an earlier device.
+  for (const entry of pruned) {
+    context.invalidateClientsForDevice?.(entry.deviceId, { reason: "device-pair-removed" });
+  }
   for (const entry of pruned) {
     context.logGateway.info(
       `device pairing pruned superseded silent pairing device=${entry.deviceId} roles=${entry.roles.join(",") || "none"}`,
     );
-    // Invalidate before disconnect so buffered frames from a racing reconnect
-    // fail authorization, mirroring device.pair.remove ordering.
-    context.invalidateClientsForDevice?.(entry.deviceId, { reason: "device-pair-removed" });
-    // A device-backed node may also hold a legacy nodes/paired.json row under the
-    // same id; retire it too. Pruned devices are offline (connected ones are
-    // skipped), so there is no live node session or queued action state to clear.
-    const removedNode = await removePairedNode(entry.deviceId, params.baseDir);
-    if (removedNode || entry.roles.includes("node")) {
+    if (entry.roles.includes("node")) {
+      // Persistent pruning is a node removal owner too. Clear disconnected
+      // queues, wake lifecycles, and runtime metadata before session teardown.
+      clearRemovedNodeRuntimeState({ nodeId: entry.deviceId, context });
+    }
+    await reconcileRevokedDeviceWorker(context, entry.deviceId);
+    if (entry.roles.includes("node")) {
       context.broadcast(
         "node.pair.resolved",
         { requestId: "", nodeId: entry.deviceId, decision: "removed", ts: Date.now() },

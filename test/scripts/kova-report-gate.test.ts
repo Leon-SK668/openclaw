@@ -1,26 +1,27 @@
 // Kova report gate tests use trimmed values from a real deep-profile release report.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import {
   evaluateToleratedKovaReport,
   evaluateToleratedPartialKovaReport,
   evaluateToleratedProfiledKovaReport,
-} from "../../scripts/lib/kova-report-gate.mjs";
+} from "../../scripts/lib/kova-report-gate.mts";
+import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 type JsonObject = Record<string, unknown>;
-type PathPart = number | string;
-type ReportMutation = [string, (report: JsonObject) => void];
 
-const tempRoots: string[] = [];
-const SCRIPT_PATH = "scripts/lib/kova-report-gate.mjs";
+const tempRoots = useAutoCleanupTempDirTracker(afterEach);
+const SCRIPT_PATH = "scripts/lib/kova-report-gate.mts";
 const SCENARIO = "agent-cold-warm-message";
 const STATE = "mock-openai-provider";
 const SURFACE = "agent-cli-local-turn";
 const PROFILED_INTERPRETATION =
   "instrumented run; CPU/RSS can include profiler and diagnostic overhead";
+const STRICT_INSTRUMENTED_PERFORMANCE_OPTIONS = {
+  requireInstrumentedPerformanceContract: true,
+};
 
 function objectAt(value: unknown): JsonObject {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -36,102 +37,34 @@ function arrayAt(value: unknown): unknown[] {
   return value;
 }
 
-function valueAt(root: unknown, path: PathPart[]): unknown {
+function at(root: unknown, ...path: (number | string)[]): JsonObject {
   let current = root;
   for (const part of path) {
     current = typeof part === "number" ? arrayAt(current)[part] : objectAt(current)[part];
   }
-  return current;
+  return objectAt(current);
 }
 
-function setAt(root: unknown, path: PathPart[], value: unknown): void {
-  const parent = valueAt(root, path.slice(0, -1));
-  const key = path.at(-1);
-  if (typeof key === "number") {
-    arrayAt(parent)[key] = value;
-  } else if (typeof key === "string") {
-    objectAt(parent)[key] = value;
-  } else {
-    throw new TypeError("empty fixture path");
-  }
+function metric(...samples: number[]) {
+  return { classification: "stable", count: samples.length, samples };
 }
 
-function deleteAt(root: unknown, path: PathPart[]): void {
-  const parent = valueAt(root, path.slice(0, -1));
-  const key = path.at(-1);
-  if (typeof key !== "string") {
-    throw new TypeError("delete fixture path must end in a string");
-  }
-  delete objectAt(parent)[key];
+function commandResult(command = "ocm @env -- openclaw agent --local") {
+  return { command, status: 0, stderr: "", stdout: "", timedOut: false };
 }
 
-function metric(value: number) {
+function profilingFixture(deep = false) {
   return {
-    classification: "stable",
-    count: 1,
-    max: value,
-    median: value,
-    min: value,
-    p95: value,
-    samples: [value],
-  };
-}
-
-function commandResult() {
-  return {
-    command: "ocm @env -- openclaw agent --local",
-    status: 0,
-    stderr: "",
-    stdout: "",
-    timedOut: false,
-  };
-}
-
-function cleanupResult() {
-  return {
-    command: "ocm env destroy env --json",
-    status: 0,
-    stderr: "",
-    stdout: "",
-    timedOut: false,
-  };
-}
-
-function targetCleanup() {
-  return {
-    command: "ocm runtime remove runtime --json",
-    result: cleanupResult(),
-    runtimeName: "runtime",
-    status: "removed",
-  };
-}
-
-function normalProfiling() {
-  return {
-    affectsResourceMeasurements: false,
-    baselineEligible: true,
-    deepProfile: false,
-    diagnosticReport: false,
-    enabled: false,
-    heapSnapshot: false,
-    interpretation: "normal user-path resource measurements",
-    nodeProfile: false,
+    affectsPerformanceMeasurements: deep,
+    affectsResourceMeasurements: deep,
+    baselineEligible: !deep,
+    deepProfile: deep,
+    diagnosticReport: deep,
+    enabled: deep,
+    heapSnapshot: deep,
+    nodeProfile: deep,
     profileOnFailure: false,
-    schemaVersion: "kova.profiling.v1",
-  };
-}
-
-function deepProfiling() {
-  return {
-    affectsResourceMeasurements: true,
-    baselineEligible: false,
-    deepProfile: true,
-    diagnosticReport: true,
-    enabled: true,
-    heapSnapshot: true,
-    interpretation: PROFILED_INTERPRETATION,
-    nodeProfile: true,
-    profileOnFailure: false,
+    interpretation: deep ? PROFILED_INTERPRETATION : "normal user-path resource measurements",
     schemaVersion: "kova.profiling.v1",
   };
 }
@@ -139,22 +72,105 @@ function deepProfiling() {
 function infoCard() {
   return {
     kind: "filtered-required-scenario",
-    scenario: "fresh-install",
     severity: "info",
-    state: "fresh",
     status: "MISSING",
   };
 }
 
-function partialReport(): JsonObject {
+function makeRecord(deep = false): JsonObject {
+  const cpuPercentMax = deep ? 156.2 : 80;
+  const peakRssMb = deep ? 923.7 : 650;
   return {
-    baseline: null,
-    controls: {
-      exclude: [],
-      gate: true,
-      include: [`scenario:${SCENARIO}`],
-      repeat: 1,
+    scenario: SCENARIO,
+    surface: SURFACE,
+    state: { id: STATE },
+    status: deep ? "FAIL" : "PASS",
+    cleanup: "destroyed",
+    cleanupResult: commandResult("ocm env destroy env --json"),
+    phases: [{ commands: [commandResult().command], results: [commandResult()] }],
+    profiling: profilingFixture(deep),
+    measurements: {
+      cpuPercentMax,
+      peakRssMb,
+      profilingAffectsPerformanceMeasurements: deep,
+      ...(deep
+        ? {
+            profilingAffectsResourceMeasurements: true,
+            profilingBaselineEligible: false,
+            profilingEnabled: true,
+            profilingResourceInterpretation: PROFILED_INTERPRETATION,
+            resourceByRole: { "agent-process": { maxCpuPercent: cpuPercentMax, peakRssMb } },
+          }
+        : {}),
     },
+    ...(deep
+      ? {
+          violations: [
+            { kind: "threshold", metric: "peakRssMb" },
+            {
+              kind: "resource",
+              metric: "resourceByRole.agent-process.peakRssMb",
+              role: "agent-process",
+            },
+          ].map((violation) =>
+            Object.assign(violation, {
+              actual: peakRssMb,
+              expected: "<= 900",
+              message: violation.metric,
+            }),
+          ),
+        }
+      : {}),
+  };
+}
+
+function counts(records: JsonObject[]) {
+  const statuses: Record<string, number> = {};
+  for (const record of records) {
+    const status = String(record.status);
+    statuses[status] = (statuses[status] ?? 0) + 1;
+  }
+  return statuses;
+}
+
+function syncRecords(report: JsonObject, records: JsonObject[]) {
+  const profiled = (rows: JsonObject[]) =>
+    rows.filter((row) => objectAt(row.profiling).enabled).length;
+  const groups = [...new Set(records.map((record) => record.scenario))].map((scenario) => {
+    const rows = records.filter((record) => record.scenario === scenario);
+    return {
+      key: `${String(scenario)}|${SURFACE}|${STATE}`,
+      scenario,
+      surface: SURFACE,
+      state: STATE,
+      statuses: counts(rows),
+      sampleCount: rows.length,
+      profiledRunCount: profiled(rows),
+      resourceInterpretation: profiled(rows) ? "instrumented" : "normal",
+      metrics: Object.fromEntries(
+        ["cpuPercentMax", "peakRssMb"].map((id) => [
+          id,
+          metric(...rows.map((row) => Number(objectAt(row.measurements)[id]))),
+        ]),
+      ),
+    };
+  });
+  report.records = records;
+  report.summary = { statuses: counts(records), total: records.length };
+  report.performance = {
+    groups,
+    groupCount: groups.length,
+    profiledRunCount: profiled(records),
+    repeat: objectAt(report.controls).repeat,
+    schemaVersion: "kova.performance.v1",
+    unstableGroupCount: 0,
+  };
+}
+
+function partialReport(): JsonObject {
+  const report = {
+    baseline: null,
+    controls: { exclude: [], gate: true, include: [`scenario:${SCENARIO}`], repeat: 1 },
     gate: {
       baseline: null,
       blockingCount: 0,
@@ -162,714 +178,466 @@ function partialReport(): JsonObject {
       complete: false,
       enabled: true,
       infoCount: 1,
+      instrumentedPerformanceIncompleteCount: 0,
       missingRequiredCount: 1,
       ok: false,
       partial: true,
       schemaVersion: "kova.gate.v1",
       verdict: "PARTIAL",
+      warning: [],
       warningCount: 0,
     },
     mode: "execution",
-    performance: {
-      groupCount: 1,
-      groups: [
-        {
-          key: `${SCENARIO}|${SURFACE}|${STATE}`,
-          metrics: {
-            cpuPercentMax: metric(80),
-            peakRssMb: metric(650),
-          },
-          profiledRunCount: 0,
-          resourceInterpretation: "normal",
-          sampleCount: 1,
-          scenario: SCENARIO,
-          state: STATE,
-          statuses: { PASS: 1 },
-          surface: SURFACE,
-        },
-      ],
-      profiledRunCount: 0,
-      repeat: 1,
-      schemaVersion: "kova.performance.v1",
-      unstableGroupCount: 0,
-    },
-    records: [
-      {
-        cleanup: "destroyed",
-        cleanupResult: cleanupResult(),
-        measurements: {
-          cpuPercentMax: 80,
-          peakRssMb: 650,
-        },
-        phases: [{ id: "agent-turn", results: [commandResult()] }],
-        profiling: normalProfiling(),
-        scenario: SCENARIO,
-        state: { id: STATE },
-        status: "PASS",
-        surface: SURFACE,
-        violations: [],
-      },
-    ],
     schemaVersion: "kova.report.v1",
-    summary: { statuses: { PASS: 1 }, total: 1 },
     target: "local-build:/workspace/openclaw",
-    targetCleanup: targetCleanup(),
+    targetCleanup: {
+      result: commandResult("ocm runtime remove runtime --json"),
+      status: "removed",
+    },
   };
+  syncRecords(report, [makeRecord()]);
+  return report;
 }
 
 function profiledResourceReport(): JsonObject {
-  const violationMessages = [
-    "peak RSS 923.7 MB exceeded threshold 900 MB",
-    "agent-process peak RSS 923.7 MB exceeded threshold 900 MB",
-  ];
-  return {
-    baseline: null,
-    controls: {
-      exclude: [],
-      gate: true,
-      include: [`scenario:${SCENARIO}`],
-      repeat: 1,
-    },
-    gate: {
-      baseline: null,
-      blockingCount: 1,
-      cards: [
-        infoCard(),
-        {
-          failedCommand: null,
-          kind: "openclaw-failure",
-          measurements: { cpuPercentMax: 156.2, peakRssMb: 923.7 },
-          scenario: SCENARIO,
-          severity: "blocking",
-          state: STATE,
-          status: "FAIL",
-          summary: violationMessages[0],
-          violations: violationMessages,
-        },
-      ],
-      complete: false,
-      enabled: true,
-      infoCount: 1,
-      missingRequiredCount: 1,
-      ok: false,
-      partial: true,
-      schemaVersion: "kova.gate.v1",
-      verdict: "DO_NOT_SHIP",
-      warningCount: 0,
-    },
-    mode: "execution",
-    performance: {
-      groupCount: 1,
-      groups: [
-        {
-          key: `${SCENARIO}|${SURFACE}|${STATE}`,
-          metrics: {
-            cpuPercentMax: metric(156.2),
-            peakRssMb: metric(923.7),
-          },
-          profiledRunCount: 1,
-          resourceInterpretation: "instrumented",
-          sampleCount: 1,
-          scenario: SCENARIO,
-          state: STATE,
-          statuses: { FAIL: 1 },
-          surface: SURFACE,
-        },
-      ],
-      profiledRunCount: 1,
-      repeat: 1,
-      schemaVersion: "kova.performance.v1",
-      unstableGroupCount: 0,
-    },
-    records: [
+  const report = partialReport();
+  const record = makeRecord(true);
+  syncRecords(report, [record]);
+  const messages = arrayAt(record.violations).map((violation) => objectAt(violation).message);
+  Object.assign(objectAt(report.gate), {
+    blockingCount: 1,
+    verdict: "DO_NOT_SHIP",
+    cards: [
+      infoCard(),
       {
-        cleanup: "destroyed",
-        cleanupResult: cleanupResult(),
-        measurements: {
-          cpuPercentMax: 156.2,
-          peakRssMb: 923.7,
-          profilingAffectsResourceMeasurements: true,
-          profilingBaselineEligible: false,
-          profilingEnabled: true,
-          profilingResourceInterpretation: PROFILED_INTERPRETATION,
-          resourceByRole: {
-            "agent-process": { maxCpuPercent: 156.2, peakRssMb: 923.7 },
-          },
-        },
-        phases: [{ id: "agent-turn", results: [commandResult()] }],
-        profiling: deepProfiling(),
-        scenario: SCENARIO,
-        state: { id: STATE },
+        failedCommand: null,
+        kind: "openclaw-failure",
+        severity: "blocking",
         status: "FAIL",
-        surface: SURFACE,
-        violations: [
-          {
-            actual: 923.7,
-            expected: "<= 900",
-            kind: "threshold",
-            message: violationMessages[0],
-            metric: "peakRssMb",
-          },
-          {
-            actual: 923.7,
-            expected: "<= 900",
-            kind: "resource",
-            message: violationMessages[1],
-            metric: "resourceByRole.agent-process.peakRssMb",
-            role: "agent-process",
-          },
-        ],
+        scenario: SCENARIO,
+        state: STATE,
+        summary: messages[0],
+        violations: messages,
+        measurements: { cpuPercentMax: 156.2, peakRssMb: 923.7 },
       },
     ],
-    schemaVersion: "kova.report.v1",
-    summary: { statuses: { FAIL: 1 }, total: 1 },
-    target: "local-build:/workspace/openclaw",
-    targetCleanup: targetCleanup(),
+  });
+  return report;
+}
+
+function addHistoricalTimeline(report: JsonObject): JsonObject {
+  const phase = {
+    id: "pre-cleanup-timeline",
+    driverKind: "kova",
+    measurementScope: "cleanup",
+    commands: [],
+    results: [],
+    metrics: {
+      timeline: {
+        schemaVersion: "kova.timelineCollector.v1",
+        commandStatus: 0,
+        available: true,
+        openSpans: [{ name: "gateway.ready", spanId: "terminal-ready", pid: 4321 }],
+        keySpans: {},
+      },
+    },
   };
+  arrayAt(at(report, "records", 0).phases).push(phase);
+  return phase;
 }
 
 function attachPassingBaseline(report: JsonObject): void {
-  report.baseline = {
-    comparison: {
-      baselineEntryCount: 1,
-      generatedAt: "2026-07-09T00:00:00.000Z",
-      groups: [],
-      missing: [],
-      missingBaselineCount: 0,
-      ok: true,
-      regressionCount: 0,
-      regressions: [],
-      schemaVersion: "kova.baselineComparison.v1",
-    },
-    path: "/tmp/baseline.json",
-  };
-  objectAt(report.gate).baseline = {
+  const common = {
     baselineEntryCount: 1,
     missing: [],
     missingBaselineCount: 0,
     ok: true,
-    regressedGroups: [],
     regressionCount: 0,
+  };
+  report.baseline = {
+    comparison: {
+      ...common,
+      regressions: [],
+      schemaVersion: "kova.baselineComparison.v1",
+    },
+  };
+  objectAt(report.gate).baseline = {
+    ...common,
+    regressedGroups: [],
     schemaVersion: "kova.gateBaselineSummary.v1",
   };
 }
 
-function blockingCard(report: JsonObject): JsonObject {
-  const cards = arrayAt(objectAt(report.gate).cards);
-  const card = cards.find((candidate) => objectAt(candidate).severity === "blocking");
-  return objectAt(card);
+function markRecordInstrumented(report: JsonObject, recordIndex = 0): JsonObject {
+  const record = at(report, "records", recordIndex);
+  record.profiling = profilingFixture(true);
+  at(record, "measurements").profilingAffectsPerformanceMeasurements = true;
+  syncRecords(report, arrayAt(report.records).map(objectAt));
+  return record;
 }
 
-function writeReport(report: unknown): string {
-  const root = mkdtempSync(join(tmpdir(), "openclaw-kova-report-"));
-  tempRoots.push(root);
+function setInstrumentedAssessment(record: JsonObject, skipped: JsonObject[] = []): void {
+  objectAt(record.measurements).performanceThresholdSkippedCount = skipped.length;
+  record.performanceThresholdAssessment = {
+    complete: skipped.length === 0,
+    reason: skipped.length ? "instrumented-performance-measurement" : null,
+    rerun: skipped.length ? "rerun without profiling for gateable performance evidence" : null,
+    schemaVersion: "kova.performanceThresholdAssessment.v1",
+    skipped,
+    skippedCount: skipped.length,
+  };
+}
+
+function attachInstrumentedPerformanceWarning(
+  report: JsonObject,
+  recordIndex = 0,
+  required = true,
+): void {
+  const metricId = "resourceByRole.status-cli.peakRssMb";
+  const actual = 612.4;
+  const threshold = 900;
+  const record = markRecordInstrumented(report, recordIndex);
+  setInstrumentedAssessment(record, [
+    {
+      actual,
+      affectsRecordStatus: false,
+      metric: metricId,
+      reason: "instrumented-performance-measurement",
+      status: "SKIPPED",
+      threshold,
+    },
+  ]);
+  const gate = objectAt(report.gate);
+  if (!required) {
+    arrayAt(gate.warning).push({ scenario: SCENARIO, state: STATE });
+  }
+  arrayAt(gate.cards).push({
+    kind: "instrumented-performance-thresholds",
+    measurements: {
+      firstActual: actual,
+      firstMetric: metricId,
+      firstThreshold: threshold,
+      skippedCount: 1,
+    },
+    required,
+    scenario: SCENARIO,
+    severity: "warning",
+    state: STATE,
+    status: "SKIPPED",
+    violations: [],
+  });
+  gate.warningCount = Number(gate.warningCount) + 1;
+  gate.instrumentedPerformanceIncompleteCount =
+    Number(gate.instrumentedPerformanceIncompleteCount) + Number(required);
+}
+
+function stripInstrumentedPerformanceContract(report: JsonObject): JsonObject {
+  const gate = objectAt(report.gate);
+  delete gate.instrumentedPerformanceIncompleteCount;
+  for (const recordValue of arrayAt(report.records)) {
+    const record = objectAt(recordValue);
+    const measurements = objectAt(record.measurements);
+    const profiling = objectAt(record.profiling);
+    delete profiling.affectsPerformanceMeasurements;
+    delete measurements.profilingAffectsPerformanceMeasurements;
+  }
+  return report;
+}
+
+function duplicatePassingRecord(report: JsonObject): void {
+  const records = arrayAt(report.records).map(objectAt);
+  objectAt(report.controls).repeat = 2;
+  syncRecords(report, [...records, structuredClone(records[0]!)]);
+}
+
+function addProfiledPassRecord(report: JsonObject): JsonObject {
+  const records = arrayAt(report.records).map(objectAt);
+  const passRecord = {
+    ...structuredClone(records[0]),
+    scenario: "passing-agent-message",
+    status: "PASS",
+  };
+  delete objectAt(passRecord).violations;
+  syncRecords(report, [...records, passRecord]);
+  return passRecord;
+}
+
+function runGate(report: JsonObject, ...args: string[]) {
+  const root = tempRoots.make("openclaw-kova-report-");
   const reportPath = join(root, "report.json");
   writeFileSync(reportPath, `${JSON.stringify(report)}\n`);
-  return reportPath;
+  return spawnSync(process.execPath, [SCRIPT_PATH, reportPath, ...args], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+  });
 }
 
-function expectProfiledRejection(report: JsonObject): void {
-  expect(evaluateToleratedProfiledKovaReport(report).ok).toBe(false);
-}
+it.each([
+  ["filtered-partial", partialReport],
+  ["profiled-resource-only", profiledResourceReport],
+] as const)(
+  "accepts historical %s reports only in automatic mode",
+  (classification, makeReport) => {
+    const report = stripInstrumentedPerformanceContract(makeReport());
+    expect(evaluateToleratedKovaReport(report)).toEqual({ classification, ok: true });
+    expect(evaluateToleratedKovaReport(report, STRICT_INSTRUMENTED_PERFORMANCE_OPTIONS).ok).toBe(
+      false,
+    );
+  },
+);
 
-function expectPartialRejection(report: JsonObject): void {
-  expect(evaluateToleratedPartialKovaReport(report).ok).toBe(false);
-}
+it("reconciles repeated instrumented warnings one-to-one", () => {
+  const report = partialReport();
+  duplicatePassingRecord(report);
+  attachInstrumentedPerformanceWarning(report, 0, false);
+  attachInstrumentedPerformanceWarning(report, 1, false);
 
-afterEach(() => {
-  for (const root of tempRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
-  }
+  expect(evaluateToleratedPartialKovaReport(report)).toEqual({ ok: true });
 });
 
-describe("scripts/lib/kova-report-gate.mjs", () => {
-  it("accepts an exact filtered PARTIAL execution report", () => {
-    expect(evaluateToleratedPartialKovaReport(partialReport())).toEqual({ ok: true });
-    expect(evaluateToleratedKovaReport(partialReport())).toEqual({
-      classification: "filtered-partial",
-      ok: true,
-    });
-  });
+it("accepts a declared collector-only phase without commands", () => {
+  const report = partialReport();
+  at(report, "records", 0).phases = [
+    {
+      collectionIntent: "post-ready-health",
+      commands: [],
+      driverKind: "none",
+      evidence: ["startup logs"],
+      id: "logs",
+      metrics: { schemaVersion: "kova.envMetrics.v1" },
+      results: [],
+    },
+  ];
 
-  it("accepts an exact deep-profile resource-only rejection", () => {
-    expect(evaluateToleratedProfiledKovaReport(profiledResourceReport())).toEqual({
-      ok: true,
-    });
-    expect(evaluateToleratedKovaReport(profiledResourceReport())).toEqual({
-      classification: "profiled-resource-only",
-      ok: true,
-    });
-  });
+  expect(evaluateToleratedPartialKovaReport(report)).toEqual({ ok: true });
+});
 
-  it("accepts independently matching non-regressing baseline evidence", () => {
-    const partial = partialReport();
-    const profiled = profiledResourceReport();
-    attachPassingBaseline(partial);
-    attachPassingBaseline(profiled);
+it.each([
+  ["current filtered", partialReport, ["--require-instrumented-performance-contract"]],
+  ["historical profiled", profiledResourceReport, []],
+] as const)(
+  "accepts %s reports with historical diagnostics at the CLI",
+  (_name, makeReport, flags) => {
+    const report = makeReport();
+    addHistoricalTimeline(report);
+    const result = runGate(report, ...flags);
+    expect(result.status, result.stderr).toBe(0);
+  },
+);
 
-    expect(evaluateToleratedPartialKovaReport(partial)).toEqual({ ok: true });
-    expect(evaluateToleratedProfiledKovaReport(profiled)).toEqual({ ok: true });
-  });
-
-  it("accepts proven already-absent cleanup results", () => {
+it.each([
+  [
+    "unrelated phase",
+    (_report, phase) => {
+      phase.id = "other-history";
+    },
+    "commandless phase was not a collector-only phase",
+  ],
+  [
+    "wrong owner",
+    (_report, phase) => {
+      phase.driverKind = "none";
+    },
+    "historical timeline phase identity was invalid",
+  ],
+  [
+    "wrong scope",
+    (_report, phase) => {
+      phase.measurementScope = "product";
+    },
+    "historical timeline phase identity was invalid",
+  ],
+  [
+    "missing timeline",
+    (_report, phase) => {
+      delete objectAt(phase.metrics).timeline;
+    },
+    "invalid historical timeline",
+  ],
+  [
+    "wrong timeline schema",
+    (_report, phase) => {
+      at(phase, "metrics", "timeline").schemaVersion = "other";
+    },
+    "historical timeline collector was invalid",
+  ],
+  [
+    "malformed spans",
+    (_report, phase) => {
+      at(phase, "metrics", "timeline").openSpans = {};
+    },
+    "invalid historical timeline open spans",
+  ],
+  [
+    "metadata without scenario work",
+    (report, phase) => {
+      at(report, "records", 0).phases = [phase];
+    },
+    "record had no scenario phases",
+  ],
+  [
+    "commands disguised as history",
+    (_report, phase) => {
+      phase.commands = [commandResult().command];
+      phase.results = [commandResult()];
+    },
+    "historical timeline phase contained commands",
+  ],
+  [
+    "failed scenario command",
+    (report) => {
+      at(report, "records", 0, "phases", 0, "results", 0).status = 7;
+    },
+    "phase result 0 failed",
+  ],
+  [
+    "resource sample drift",
+    (report) => {
+      at(report, "records", 0, "measurements").peakRssMb = 999;
+    },
+    "record RSS samples did not match",
+  ],
+] satisfies Array<[string, (report: JsonObject, phase: JsonObject) => void, string]>)(
+  "rejects historical diagnostics with %s",
+  (_name, mutate, reason) => {
     const report = partialReport();
-    const record = objectAt(valueAt(report, ["records", 0]));
-    record.cleanup = "already-absent";
-    record.cleanupResult = {
-      ...cleanupResult(),
-      status: 1,
-      stderr: "environment not found",
-    };
-    const cleanup = objectAt(report.targetCleanup);
-    cleanup.status = "already-absent";
-    cleanup.result = {
-      ...cleanupResult(),
-      status: 1,
-      stderr: "runtime does not exist",
-    };
+    const phase = addHistoricalTimeline(report);
+    mutate(report, phase);
+    expect(evaluateToleratedPartialKovaReport(report)).toEqual({ ok: false, reason });
+  },
+);
 
-    expect(evaluateToleratedPartialKovaReport(report)).toEqual({ ok: true });
-  });
+it("accepts independently matching non-regressing baseline evidence", () => {
+  const partial = partialReport();
+  const profiled = profiledResourceReport();
+  attachPassingBaseline(partial);
+  attachPassingBaseline(profiled);
 
-  it("accepts profiled RSS growth emitted as a soak violation", () => {
-    const report = profiledResourceReport();
-    const message = "resource-sampled RSS grew by 42 MB, over threshold 40 MB";
-    setAt(report, ["records", 0, "measurements", "rssGrowthMb"], 42);
-    setAt(
-      report,
-      ["records", 0, "violations"],
-      [
-        {
-          actual: 42,
-          expected: "<= 40",
-          kind: "soak",
-          message,
-          metric: "rssGrowthMb",
-        },
-      ],
-    );
-    blockingCard(report).summary = message;
-    blockingCard(report).violations = [message];
+  expect(evaluateToleratedPartialKovaReport(partial)).toEqual({ ok: true });
+  expect(evaluateToleratedProfiledKovaReport(profiled)).toEqual({ ok: true });
+});
 
-    expect(evaluateToleratedProfiledKovaReport(report)).toEqual({ ok: true });
-  });
+it("accepts proven already-absent cleanup results", () => {
+  const report = partialReport();
+  const record = at(report, "records", 0);
+  record.cleanup = "already-absent";
+  record.cleanupResult = {
+    ...commandResult(),
+    status: 1,
+    stderr: "environment not found",
+  };
+  const cleanup = objectAt(report.targetCleanup);
+  cleanup.status = "already-absent";
+  cleanup.result = {
+    ...commandResult(),
+    status: 1,
+    stderr: "runtime does not exist",
+  };
 
-  it("rejects hidden violations on PASS records", () => {
-    const report = profiledResourceReport();
-    const scenario = "passing-agent-message";
-    const records = arrayAt(report.records);
-    const passRecord = objectAt(structuredClone(records[0]));
-    passRecord.scenario = scenario;
-    passRecord.status = "PASS";
-    passRecord.violations = [{ message: "hidden violation" }];
-    records.push(passRecord);
+  expect(evaluateToleratedPartialKovaReport(report)).toEqual({ ok: true });
+});
 
-    const performance = objectAt(report.performance);
-    const groups = arrayAt(performance.groups);
-    const passGroup = objectAt(structuredClone(groups[0]));
-    passGroup.key = `${scenario}|${SURFACE}|${STATE}`;
-    passGroup.scenario = scenario;
-    passGroup.statuses = { PASS: 1 };
-    groups.push(passGroup);
-    performance.groupCount = 2;
-    performance.profiledRunCount = 2;
-    report.summary = { statuses: { FAIL: 1, PASS: 1 }, total: 2 };
-
-    expectProfiledRejection(report);
-  });
-
-  const profiledMutations: ReportMutation[] = [
-    [
-      "rejects the wrong report schema",
-      (report) => setAt(report, ["schemaVersion"], "kova.report.v2"),
-    ],
-    ["rejects dry-run reports", (report) => setAt(report, ["mode"], "dry-run")],
-    [
-      "rejects the wrong gate schema",
-      (report) => setAt(report, ["gate", "schemaVersion"], "kova.gate.v2"),
-    ],
-    ["rejects disabled gate controls", (report) => setAt(report, ["controls", "gate"], false)],
-    ["rejects unfiltered reports", (report) => setAt(report, ["controls", "include"], [])],
-    ["rejects malformed extra filters", (report) => setAt(report, ["controls", "exclude"], [" "])],
-    ["rejects non-partial gate metadata", (report) => setAt(report, ["gate", "partial"], false)],
-    ["rejects complete gate metadata", (report) => setAt(report, ["gate", "complete"], true)],
-    ["rejects ok gate metadata", (report) => setAt(report, ["gate", "ok"], true)],
-    ["rejects fractional gate counts", (report) => setAt(report, ["gate", "blockingCount"], 1.5)],
-    [
-      "rejects noncanonical deep profiling",
-      (report) => setAt(report, ["records", 0, "profiling", "deepProfile"], false),
-    ],
-    [
-      "rejects inconsistent derived profiling flags",
-      (report) => setAt(report, ["records", 0, "measurements", "profilingEnabled"], false),
-    ],
-    [
-      "rejects failed phase commands",
-      (report) => setAt(report, ["records", 0, "phases", 0, "results", 0, "status"], 1),
-    ],
-    [
-      "rejects timed-out phase commands",
-      (report) => setAt(report, ["records", 0, "phases", 0, "results", 0, "timedOut"], true),
-    ],
-    [
-      "rejects retained record cleanup",
-      (report) => setAt(report, ["records", 0, "cleanup"], "retained"),
-    ],
-    [
-      "rejects failed record cleanup",
-      (report) => setAt(report, ["records", 0, "cleanupResult", "status"], 1),
-    ],
-    [
-      "rejects generic command-not-found record cleanup",
-      (report) => {
-        setAt(report, ["records", 0, "cleanup"], "already-absent");
-        setAt(report, ["records", 0, "cleanupResult", "status"], 1);
-        setAt(report, ["records", 0, "cleanupResult", "stderr"], "ocm: command not found");
-      },
-    ],
-    [
-      "rejects failed target cleanup",
-      (report) => setAt(report, ["targetCleanup", "status"], "remove-failed"),
-    ],
-    [
-      "rejects timed-out target cleanup",
-      (report) => setAt(report, ["targetCleanup", "result", "timedOut"], true),
-    ],
-    [
-      "rejects failed target removal",
-      (report) => setAt(report, ["targetCleanup", "result", "status"], 1),
-    ],
-    [
-      "rejects generic command-not-found target cleanup",
-      (report) => {
-        setAt(report, ["targetCleanup", "status"], "already-absent");
-        setAt(report, ["targetCleanup", "result", "status"], 1);
-        setAt(report, ["targetCleanup", "result", "stderr"], "ocm: command not found");
-      },
-    ],
-    ["rejects fractional summary totals", (report) => setAt(report, ["summary", "total"], 1.5)],
-    [
-      "rejects summary totals that disagree with records",
-      (report) => setAt(report, ["summary", "total"], 2),
-    ],
-    [
-      "rejects status counts that disagree with records",
-      (report) => setAt(report, ["summary", "statuses", "FAIL"], 2),
-    ],
-    ["rejects empty scenarios", (report) => setAt(report, ["records", 0, "scenario"], "")],
-    [
-      "rejects whitespace-only scenarios",
-      (report) => setAt(report, ["records", 0, "scenario"], " "),
-    ],
-    ["rejects empty state ids", (report) => setAt(report, ["records", 0, "state", "id"], "")],
-    [
-      "rejects wrong performance schemas",
-      (report) => setAt(report, ["performance", "schemaVersion"], "kova.performance.v2"),
-    ],
-    [
-      "rejects wrong performance group counts",
-      (report) => setAt(report, ["performance", "groupCount"], 2),
-    ],
-    [
-      "rejects wrong performance group keys",
-      (report) => setAt(report, ["performance", "groups", 0, "key"], "wrong"),
-    ],
-    [
-      "rejects unstable group count drift",
-      (report) => setAt(report, ["performance", "unstableGroupCount"], 1),
-    ],
-    [
-      "rejects fractional sample counts",
-      (report) => setAt(report, ["performance", "groups", 0, "sampleCount"], 1.5),
-    ],
-    [
-      "rejects group statuses that disagree with records",
-      (report) => setAt(report, ["performance", "groups", 0, "statuses", "FAIL"], 2),
-    ],
-    [
-      "rejects group profile counts that disagree with records",
-      (report) => setAt(report, ["performance", "groups", 0, "profiledRunCount"], 0),
-    ],
-    [
-      "rejects metric counts without exact samples",
-      (report) => setAt(report, ["performance", "groups", 0, "metrics", "peakRssMb", "count"], 2),
-    ],
-    [
-      "rejects metric counts above the group sample count",
-      (report) => {
-        setAt(report, ["performance", "groups", 0, "metrics", "peakRssMb", "count"], 2);
-        setAt(
-          report,
-          ["performance", "groups", 0, "metrics", "peakRssMb", "samples"],
-          [923.7, 923.7],
-        );
-      },
-    ],
-    [
-      "rejects invalid metric classifications",
-      (report) =>
-        setAt(
-          report,
-          ["performance", "groups", 0, "metrics", "peakRssMb", "classification"],
-          "unknown",
-        ),
-    ],
-    [
-      "rejects violations not bound to direct measurements",
-      (report) => setAt(report, ["records", 0, "violations", 0, "actual"], 900),
-    ],
-    [
-      "rejects violations without expectations",
-      (report) => setAt(report, ["records", 0, "violations", 0, "expected"], ""),
-    ],
-    [
-      "rejects whitespace-only violation expectations",
-      (report) => setAt(report, ["records", 0, "violations", 0, "expected"], " "),
-    ],
-    [
-      "rejects role names that disagree with role metrics",
-      (report) => setAt(report, ["records", 0, "violations", 1, "role"], "gateway"),
-    ],
-    [
-      "rejects missing role measurements",
-      (report) =>
-        deleteAt(report, [
-          "records",
-          0,
-          "measurements",
-          "resourceByRole",
-          "agent-process",
-          "peakRssMb",
-        ]),
-    ],
-    [
-      "rejects non-resource profiling violations",
-      (report) => setAt(report, ["records", 0, "violations", 0, "metric"], "agentTurnMs"),
-    ],
-    [
-      "rejects missing RSS samples in the matching group",
-      (report) => deleteAt(report, ["performance", "groups", 0, "metrics", "peakRssMb"]),
-    ],
-    [
-      "rejects missing CPU samples in the matching group",
-      (report) => deleteAt(report, ["performance", "groups", 0, "metrics", "cpuPercentMax"]),
-    ],
-    [
-      "rejects blocking cards with failed commands",
-      (report) => (blockingCard(report).failedCommand = "openclaw agent"),
-    ],
-    [
-      "rejects blocking cards with rewritten violation messages",
-      (report) => (blockingCard(report).violations = ["different message"]),
-    ],
-    [
-      "rejects blocking cards with mismatched measurements",
-      (report) => setAt(blockingCard(report), ["measurements", "peakRssMb"], 900),
-    ],
-    [
-      "rejects blocking cards mapped to another state",
-      (report) => (blockingCard(report).state = "other-state"),
-    ],
-    [
-      "rejects duplicate blocking cards",
-      (report) => {
-        const cards = arrayAt(objectAt(report.gate).cards);
-        cards.push(structuredClone(blockingCard(report)));
-        setAt(report, ["gate", "blockingCount"], 2);
-      },
-    ],
-    [
-      "rejects gate cards with inherited-property severities",
-      (report) => {
-        const cards = arrayAt(objectAt(report.gate).cards);
-        cards.push({ ...infoCard(), severity: "toString" });
-      },
-    ],
-    [
-      "rejects unexpected info gate cards",
-      (report) => {
-        const cards = arrayAt(objectAt(report.gate).cards);
-        cards.push({ ...infoCard(), kind: "openclaw-failure", status: "FAIL" });
-        setAt(report, ["gate", "infoCount"], 2);
-        setAt(report, ["gate", "missingRequiredCount"], 2);
-      },
-    ],
-    [
-      "rejects unexpected warning gate cards",
-      (report) => {
-        const cards = arrayAt(objectAt(report.gate).cards);
-        cards.push({
-          ...infoCard(),
-          kind: "openclaw-failure",
-          severity: "warning",
-          status: "FAIL",
-        });
-        setAt(report, ["gate", "warningCount"], 1);
-      },
-    ],
-    [
-      "rejects duplicate performance groups",
-      (report) => {
-        const groups = arrayAt(objectAt(report.performance).groups);
-        groups.push(structuredClone(groups[0]));
-        setAt(report, ["performance", "groupCount"], 2);
-      },
-    ],
-    [
-      "rejects report baseline regressions even when gate baseline is clean",
-      (report) => {
-        attachPassingBaseline(report);
-        setAt(report, ["baseline", "comparison", "regressionCount"], 1);
-        setAt(report, ["baseline", "comparison", "regressions"], [{}]);
-      },
-    ],
-    [
-      "rejects gate baseline regressions even when report baseline is clean",
-      (report) => {
-        attachPassingBaseline(report);
-        setAt(report, ["gate", "baseline", "regressionCount"], 1);
-        setAt(report, ["gate", "baseline", "regressedGroups"], [{}]);
-      },
-    ],
-    [
-      "rejects one-sided baseline evidence",
-      (report) => {
-        attachPassingBaseline(report);
-        setAt(report, ["gate", "baseline"], null);
-      },
-    ],
+it("accepts profiled RSS growth emitted as a soak violation", () => {
+  const report = profiledResourceReport();
+  const message = "resource-sampled RSS grew by 42 MB, over threshold 40 MB";
+  at(report, "records", 0, "measurements").rssGrowthMb = 42;
+  at(report, "records", 0).violations = [
+    { kind: "soak", metric: "rssGrowthMb", actual: 42, expected: "<= 40", message },
   ];
+  Object.assign(at(report, "gate", "cards", 1), { summary: message, violations: [message] });
 
-  for (const [name, mutate] of profiledMutations) {
-    it(name, () => {
-      const report = profiledResourceReport();
-      mutate(report);
-      expectProfiledRejection(report);
-    });
-  }
+  expect(evaluateToleratedProfiledKovaReport(report)).toEqual({ ok: true });
+});
 
-  const partialMutations: ReportMutation[] = [
-    [
-      "rejects PARTIAL gates without partial metadata",
-      (report) => setAt(report, ["gate", "partial"], false),
-    ],
-    [
-      "rejects PARTIAL gates marked complete",
-      (report) => setAt(report, ["gate", "complete"], true),
-    ],
-    ["rejects PARTIAL gates marked ok", (report) => setAt(report, ["gate", "ok"], true)],
-    [
-      "rejects PARTIAL gates without filters",
-      (report) => setAt(report, ["controls", "include"], []),
-    ],
-    [
-      "rejects PARTIAL gates with blocking cards",
-      (report) => {
-        setAt(report, ["gate", "cards", 0, "severity"], "blocking");
-        setAt(report, ["gate", "blockingCount"], 1);
-        setAt(report, ["gate", "infoCount"], 0);
-      },
-    ],
-    [
-      "rejects non-PASS PARTIAL records even with reconciled summaries",
-      (report) => {
-        setAt(report, ["records", 0, "status"], "FAIL");
-        setAt(report, ["summary", "statuses"], { FAIL: 1 });
-        setAt(report, ["performance", "groups", 0, "statuses"], { FAIL: 1 });
-      },
-    ],
-    [
-      "rejects PARTIAL status summary drift",
-      (report) => setAt(report, ["summary", "statuses", "PASS"], 2),
-    ],
-    [
-      "rejects PARTIAL phase failures",
-      (report) => setAt(report, ["records", 0, "phases", 0, "results", 0, "status"], 1),
-    ],
-    [
-      "rejects PARTIAL cleanup failures",
-      (report) => setAt(report, ["records", 0, "cleanup"], "destroy-failed"),
-    ],
-    [
-      "rejects PARTIAL target cleanup failures",
-      (report) => setAt(report, ["targetCleanup", "status"], "planned"),
-    ],
-    [
-      "rejects PARTIAL group count drift",
-      (report) => setAt(report, ["performance", "groupCount"], 0),
-    ],
-    [
-      "rejects PARTIAL fractional metric counts",
-      (report) => setAt(report, ["performance", "groups", 0, "metrics", "peakRssMb", "count"], 0.5),
-    ],
-    [
-      "rejects PARTIAL records with violations",
-      (report) => setAt(report, ["records", 0, "violations"], [{}]),
-    ],
-    [
-      "rejects PARTIAL reports without sampled RSS",
-      (report) => deleteAt(report, ["performance", "groups", 0, "metrics", "peakRssMb"]),
-    ],
-    [
-      "rejects PARTIAL reports without sampled CPU",
-      (report) => deleteAt(report, ["performance", "groups", 0, "metrics", "cpuPercentMax"]),
-    ],
-    [
-      "rejects PARTIAL one-sided baselines",
-      (report) => {
-        attachPassingBaseline(report);
-        setAt(report, ["gate", "baseline"], null);
-      },
-    ],
-  ];
+it("accepts omitted violations on a profiled PASS record", () => {
+  const report = profiledResourceReport();
+  setInstrumentedAssessment(addProfiledPassRecord(report));
 
-  for (const [name, mutate] of partialMutations) {
-    it(name, () => {
+  expect(evaluateToleratedProfiledKovaReport(report)).toEqual({ ok: true });
+});
+
+const profiledMutations: Array<[string, (report: JsonObject) => void]> = [
+  [
+    "rejects invalid metric classifications",
+    (report) =>
+      (at(report, "performance", "groups", 0, "metrics", "peakRssMb").classification = "unknown"),
+  ],
+  [
+    "rejects non-resource profiling violations",
+    (report) => (at(report, "records", 0, "violations", 0).metric = "agentTurnMs"),
+  ],
+  [
+    "rejects missing CPU samples in the matching group",
+    (report) => delete at(report, "performance", "groups", 0, "metrics").cpuPercentMax,
+  ],
+];
+
+for (const [name, mutate] of profiledMutations) {
+  it(name, () => {
+    const report = profiledResourceReport();
+    mutate(report);
+    expect(evaluateToleratedProfiledKovaReport(report).ok).toBe(false);
+  });
+}
+
+it.each(["info", "warning"])("rejects unexpected %s gate cards", (severity) => {
+  const report = profiledResourceReport();
+  const gate = objectAt(report.gate);
+  arrayAt(gate.cards).push({ ...infoCard(), severity, kind: "openclaw-failure", status: "FAIL" });
+  Object.assign(
+    gate,
+    severity === "info" ? { infoCount: 2, missingRequiredCount: 2 } : { warningCount: 1 },
+  );
+  expect(evaluateToleratedProfiledKovaReport(report).ok).toBe(false);
+});
+
+it("rejects duplicate repeat cards that mask distinct assessments", () => {
+  const report = partialReport();
+  duplicatePassingRecord(report);
+  attachInstrumentedPerformanceWarning(report, 0);
+  attachInstrumentedPerformanceWarning(report, 1);
+  at(report, "records", 1, "performanceThresholdAssessment", "skipped", 0).metric = "cpuPercentMax";
+  expect(evaluateToleratedPartialKovaReport(report).ok).toBe(false);
+});
+
+it.each([
+  ["reused RSS", "peakRssMb", [640, 650], 650],
+  ["reused CPU", "cpuPercentMax", [70, 80], 80],
+] as const)("checks %s measurement samples at the CLI boundary", (_name, id, samples, second) => {
+  const report = partialReport();
+  duplicatePassingRecord(report);
+  at(report, "records", 1, "measurements")[id] = second;
+  at(report, "performance", "groups", 0, "metrics")[id] = metric(...samples);
+  const result = runGate(report, "--require-instrumented-performance-contract");
+
+  expect(result.error).toBeUndefined();
+  expect(result.signal).toBeNull();
+  expect(result.status).toBe(1);
+  const label = id === "peakRssMb" ? "RSS" : "CPU";
+  expect(result.stderr).toContain(`record ${label} samples did not match`);
+});
+
+it.each([
+  [
+    "current producer retained failure",
+    profiledResourceReport,
+    ["--require-instrumented-performance-contract"],
+  ],
+  [
+    "PARTIAL gate had incomplete required instrumented performance evidence",
+    () => {
       const report = partialReport();
-      mutate(report);
-      expectPartialRejection(report);
-    });
-  }
-
-  it("exits zero for profiling-only resource failures", () => {
-    const result = spawnSync(
-      process.execPath,
-      [SCRIPT_PATH, writeReport(profiledResourceReport())],
-      { cwd: process.cwd(), encoding: "utf8" },
-    );
-
-    expect(result.status).toBe(0);
-    expect(result.stdout).toContain("profiled-resource-only");
-  });
-
-  it("exits non-zero for malformed tolerated-report candidates", () => {
-    const report = partialReport();
-    setAt(report, ["summary", "total"], 2);
-    const result = spawnSync(process.execPath, [SCRIPT_PATH, writeReport(report)], {
-      cwd: process.cwd(),
-      encoding: "utf8",
-    });
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Kova verdict is not tolerable");
-  });
-
-  it("runs the CLI guard from paths that need file URL escaping", () => {
-    const root = mkdtempSync(join(tmpdir(), "openclaw-kova report-"));
-    tempRoots.push(root);
-    const scriptDir = join(root, "script dir");
-    mkdirSync(scriptDir);
-    const scriptPath = join(scriptDir, "kova-report-gate.mjs");
-    copyFileSync(SCRIPT_PATH, scriptPath);
-    const report = partialReport();
-    setAt(report, ["summary", "total"], 2);
-
-    const result = spawnSync(process.execPath, [scriptPath, writeReport(report)], {
-      cwd: process.cwd(),
-      encoding: "utf8",
-    });
-
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Kova verdict is not tolerable");
-  });
+      attachInstrumentedPerformanceWarning(report);
+      return report;
+    },
+    [],
+  ],
+  [
+    "record profiling performance provenance drift",
+    () => stripInstrumentedPerformanceContract(partialReport()),
+    ["--require-instrumented-performance-contract"],
+  ],
+] as const)("rejects CLI evidence: %s", (message, makeReport, flags) => {
+  const result = runGate(makeReport(), ...flags);
+  expect(result).toMatchObject({ status: 1, stderr: expect.stringContaining(message) });
 });

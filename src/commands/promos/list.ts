@@ -1,21 +1,8 @@
-/** Lists active ClawHub promotional model offers. */
 import { sanitizeTerminalText } from "../../../packages/terminal-core/src/safe-text.js";
 import { formatCliCommand } from "../../cli/command-format.js";
-import {
-  ClawHubRequestError,
-  fetchClawHubPromotions,
-  type ClawHubPromotion,
-} from "../../infra/clawhub.js";
-import { markPromotionSlugsNotified } from "../../infra/promotions-feed.js";
-import type { RuntimeEnv } from "../../runtime.js";
-
-function formatWindowEnd(promotion: ClawHubPromotion): string {
-  const daysLeft = Math.max(0, Math.ceil((promotion.endsAt - Date.now()) / 86_400_000));
-  if (daysLeft === 0) {
-    return "ends today";
-  }
-  return daysLeft === 1 ? "1 day left" : `${daysLeft} days left`;
-}
+import { ClawHubRequestError } from "../../infra/clawhub-client.js";
+import { fetchClawHubPromotions, type ClawHubPromotion } from "../../infra/clawhub-promotions.js";
+import { type RuntimeEnv, writeRuntimeJson } from "../../runtime.js";
 
 export async function promosListCommand(opts: { json?: boolean }, runtime: RuntimeEnv) {
   let promotions: ClawHubPromotion[];
@@ -25,18 +12,15 @@ export async function promosListCommand(opts: { json?: boolean }, runtime: Runti
     if (!(error instanceof ClawHubRequestError) || error.status !== 404) {
       throw error;
     }
-    runtime.log(
-      opts.json
-        ? JSON.stringify({ promotions: [] }, null, 2)
-        : "Promotions are not available from ClawHub yet.",
-    );
+    if (opts.json) {
+      writeRuntimeJson(runtime, { promotions: [] });
+    } else {
+      runtime.log("Promotions are not available from ClawHub yet.");
+    }
     return;
   }
-  // The user has now seen these offers; suppress the one-time passive
-  // discovery notice for them (`models list` reads the same markers).
-  markPromotionSlugsNotified(promotions.map((promotion) => promotion.slug));
   if (opts.json) {
-    runtime.log(JSON.stringify({ promotions }, null, 2));
+    writeRuntimeJson(runtime, { promotions });
     return;
   }
   if (promotions.length === 0) {
@@ -48,7 +32,11 @@ export async function promosListCommand(opts: { json?: boolean }, runtime: Runti
   const safe = sanitizeTerminalText;
   for (const promotion of promotions) {
     const sponsor = promotion.sponsor ? ` — ${safe(promotion.sponsor)}` : "";
-    runtime.log(`${safe(promotion.title)}${sponsor} (${formatWindowEnd(promotion)})`);
+    const title = safe(promotion.title);
+    const daysLeft = Math.max(0, Math.floor((promotion.endsAt - Date.now()) / 86_400_000));
+    const windowEnd =
+      daysLeft === 0 ? "ends today" : daysLeft === 1 ? "1 day left" : `${daysLeft} days left`;
+    runtime.log(`${title}${sponsor} (${windowEnd})`);
     runtime.log(`  ${safe(promotion.blurb)}`);
     for (const model of promotion.models) {
       const alias = model.alias ? ` (${safe(model.alias)})` : "";

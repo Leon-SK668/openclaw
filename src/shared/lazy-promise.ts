@@ -8,6 +8,37 @@ export type LazyPromiseLoader<T> = {
   clear: () => void;
 };
 
+/** Returns the cached promise for a key, creating and storing it when absent. */
+export function getOrCreatePromise<K, V>(
+  cache: Map<K, Promise<V>>,
+  key: K,
+  create: () => Promise<V>,
+  options: {
+    /** Defaults to true; set false to allow retry after a rejected load. */
+    cacheRejections?: boolean;
+    /** Remove the promise after either outcome when the map only tracks in-flight work. */
+    evictOnSettled?: boolean;
+  } = {},
+): Promise<V> {
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const created = create();
+  cache.set(key, created);
+  const evict = () => {
+    if (cache.get(key) === created) {
+      cache.delete(key);
+    }
+  };
+  if (options.evictOnSettled === true) {
+    void created.then(evict, evict);
+  } else if (options.cacheRejections === false) {
+    void created.catch(evict);
+  }
+  return created;
+}
+
 /** Options for controlling lazy promise cache behavior. */
 type LazyPromiseLoaderOptions = {
   /** Keep rejected promises cached instead of allowing the next caller to retry. */
@@ -63,9 +94,6 @@ export function createLazyPromise<T>(
 }
 
 /** Convenience wrapper for dynamic-import-shaped loaders. */
-export function createLazyImportLoader<T>(
-  load: () => Promise<T>,
-  options?: LazyPromiseLoaderOptions,
-): LazyPromiseLoader<T> {
-  return createLazyPromiseLoader(load, options);
+export function createLazyImportLoader<T>(load: () => Promise<T>): LazyPromiseLoader<T> {
+  return createLazyPromiseLoader(load);
 }

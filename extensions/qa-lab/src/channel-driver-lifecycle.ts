@@ -12,12 +12,7 @@ export type QaChannelDriverLifecycleState =
   | { status: "stopped" }
   | { runtime: QaChannelDriverRuntime; status: "running" };
 
-export type QaChannelDriverLifecycle = {
-  readonly state: QaChannelDriverLifecycleState;
-  restart(): Promise<QaChannelDriverRuntime>;
-  start(): Promise<QaChannelDriverRuntime>;
-  stop(): Promise<void>;
-};
+export type QaChannelDriverLifecycle = ReturnType<typeof createQaChannelDriverLifecycle>;
 
 export type QaChannelDriverLifecycleScenarioId =
   | "cold-start"
@@ -45,44 +40,46 @@ export function createQaChannelDriverLifecycle(
     outputDir: string;
   },
   deps: QaChannelDriverLifecycleDeps = {},
-): QaChannelDriverLifecycle {
+) {
   const createAdapter = deps.createAdapter ?? createQaTransportAdapter;
   const discoverAdapterFactories = deps.listAdapterFactories ?? listAdapterFactories;
   let state: QaChannelDriverLifecycleState = { status: "stopped" };
 
-  const lifecycle: QaChannelDriverLifecycle = {
+  const startRuntime = async (): Promise<QaChannelDriverRuntime> => {
+    if (state.status === "running") {
+      return state.runtime;
+    }
+    const runtime = await createAdapter(
+      {
+        ...params,
+        state: createQaBusState(),
+      },
+      await discoverAdapterFactories(),
+    );
+    state = { runtime, status: "running" };
+    return runtime;
+  };
+
+  const stopRuntime = async (): Promise<void> => {
+    if (state.status === "stopped") {
+      return;
+    }
+    await state.runtime.cleanupWithoutGateway();
+    state = { status: "stopped" };
+  };
+
+  // QA scenario drivers await each transition; overlapping calls are best effort.
+  return {
     get state() {
       return state;
     },
     async restart() {
-      await lifecycle.stop();
-      return await lifecycle.start();
+      await stopRuntime();
+      return await startRuntime();
     },
-    async start() {
-      if (state.status === "running") {
-        return state.runtime;
-      }
-      const runtime = await createAdapter(
-        {
-          ...params,
-          state: createQaBusState(),
-        },
-        await discoverAdapterFactories(),
-      );
-      state = { runtime, status: "running" };
-      return runtime;
-    },
-    async stop() {
-      if (state.status === "stopped") {
-        return;
-      }
-      const runtime = state.runtime;
-      await runtime.cleanup();
-      state = { status: "stopped" };
-    },
+    start: startRuntime,
+    stop: stopRuntime,
   };
-
-  return lifecycle;
 }
 
 export async function runQaChannelDriverLifecycleScenarios(params: {

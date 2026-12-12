@@ -1,245 +1,539 @@
 // Control UI tests cover the settings profile page against a mocked Gateway.
-import { chromium, type Browser, type Page } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
+import { expect, type Page } from "playwright/test";
+import { beforeEach, it } from "vitest";
+import { CONTROL_UI_BOOTSTRAP_CONFIG_PATH } from "../../../src/gateway/control-ui-bootstrap-contract.ts";
+import { createControlUiE2eArtifactDir } from "../test-helpers/control-ui-e2e-artifacts.ts";
+import { takeControlUiScreenshotFrame } from "../test-helpers/control-ui-e2e-screenshot.ts";
 import {
-  canRunPlaywrightChromium,
   installMockGateway,
-  resolvePlaywrightChromiumExecutablePath,
-  startControlUiE2eServer,
-  type ControlUiE2eServer,
+  createControlUiMockBootstrapConfig,
+  defaultControlUiFeatureMethods,
+  type ControlUiMockGatewayScenario,
 } from "../test-helpers/control-ui-e2e.ts";
+import { fulfillWithControlUiCsp } from "./control-ui-csp.test-support.ts";
+import { createControlUiE2eSuite } from "./control-ui-e2e-suite.test-support.ts";
+import { defineProfilePreferenceTests } from "./profile-page-preferences.test-support.ts";
 
-const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
-const chromiumAvailable = canRunPlaywrightChromium(chromiumExecutablePath);
-const allowMissingChromium = process.env.OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM === "1";
-const describeControlUiE2e = chromiumAvailable || !allowMissingChromium ? describe : describe.skip;
-
-let browser: Browser;
-let server: ControlUiE2eServer;
-
-function costTotals(totalTokens: number) {
-  return {
-    input: totalTokens,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens,
-    totalCost: 0,
-    inputCost: 0,
-    outputCost: 0,
-    cacheReadCost: 0,
-    cacheWriteCost: 0,
-    missingCostEntries: 0,
-  };
-}
-
-function localDate(daysAgo: number): string {
-  const date = new Date();
-  date.setDate(date.getDate() - daysAgo);
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${date.getFullYear()}-${month}-${day}`;
-}
-
-const costDay = (daysAgo: number, tokens: number) => ({
-  date: localDate(daysAgo),
-  ...costTotals(tokens),
+const suite = createControlUiE2eSuite({
+  name: "Control UI profile page mocked Gateway E2E",
+  startServerBeforeBrowser: true,
+  unavailableMessage: (executablePath) =>
+    `Playwright Chromium is not installed or cannot start at ${executablePath}. Run \`pnpm --dir ui exec playwright install --with-deps chromium\`, or set OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM=1 only when intentionally skipping this lane.`,
 });
 
-// Peak sits safely inside the 52-week heatmap window; the trailing three days
-// give a deterministic 3-day current streak regardless of run date.
-const usageCostResponse = {
-  updatedAt: Date.now(),
-  days: 4,
-  daily: [
-    costDay(10, 82_100_000_000),
-    costDay(2, 900_000_000),
-    costDay(1, 1_200_000_000),
-    costDay(0, 400_000_000),
-  ],
-  totals: { ...costTotals(2_800_000_000_000), totalCost: 1234.56 },
-};
+const captureUiProof = process.env.OPENCLAW_CAPTURE_UI_PROOF === "1";
+let proofDir: string;
+beforeEach(() => {
+  if (captureUiProof) {
+    proofDir = createControlUiE2eArtifactDir("profile-identity");
+  }
+});
+const avatarPng = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a6kAAAAASUVORK5CYII=",
+  "base64",
+);
+const basePath = "/wilfred";
+const profilePath = `${basePath}/settings/profile`;
 
-const sessionsUsageResponse = {
-  updatedAt: Date.now(),
-  startDate: localDate(365),
-  endDate: localDate(0),
-  sessions: [
+async function screenshot(page: Page, name: string) {
+  if (!captureUiProof) {
+    return;
+  }
+  await page.bringToFront();
+  const identity = page.locator("#settings-profile-identity");
+  const frame = await takeControlUiScreenshotFrame(
+    page,
+    identity,
+    [identity.locator(".settings-section__heading")],
     {
-      key: "agent:main:marathon",
-      label: "marathon",
-      usage: { ...costTotals(1_000), durationMs: (59 * 60 + 4) * 60 * 1000 },
+      animations: "disabled",
+      scrollTo: identity,
+      elements: [identity],
     },
-    {
-      key: "agent:main:quickie",
-      label: "quickie",
-      usage: { ...costTotals(500), durationMs: 60_000 },
-    },
-  ],
-  totals: costTotals(2_800_000_000_000),
-  aggregates: {
-    sessionCount: 4_212,
-    longestSessionDurationMs: (59 * 60 + 4) * 60 * 1000,
-    messages: {
-      total: 2_787_815,
-      user: 1_400_000,
-      assistant: 1_387_815,
-      toolCalls: 42_380,
-      toolResults: 42_380,
-      errors: 12,
-    },
-    tools: {
-      totalCalls: 42_380,
-      uniqueTools: 205,
-      tools: [
-        { name: "exec", count: 6_418 },
-        { name: "browser", count: 5_256 },
-        { name: "message", count: 4_708 },
-      ],
-    },
-    byModel: [
-      {
-        provider: "anthropic",
-        model: "claude-opus-4-8",
-        count: 9_000,
-        totals: costTotals(2_000_000_000_000),
-      },
-      { provider: "openai", model: "gpt-5.5", count: 2_000, totals: costTotals(800_000_000_000) },
-    ],
-    byProvider: [],
-    byAgent: [{ agentId: "main", totals: costTotals(2_800_000_000_000) }],
-    byChannel: [
-      { channel: "whatsapp", totals: costTotals(1_500_000_000_000) },
-      { channel: "telegram", totals: costTotals(900_000_000_000) },
-      { channel: "discord", totals: costTotals(400_000_000_000) },
-    ],
-    daily: [],
+  );
+  await writeFile(path.join(proofDir, name), frame.elements[0]!.png);
+}
+
+const testProfile = {
+  id: "11111111-1111-4111-8111-111111111111",
+  displayName: "Test Person",
+  avatarMime: null,
+  mergedInto: null,
+  createdAt: 1,
+  updatedAt: 2,
+  emails: ["test@example.com"],
+  githubIdentity: null,
+  hasAvatar: false,
+};
+const testPresenceUsers: NonNullable<ControlUiMockGatewayScenario["presenceUsers"]> = [
+  {
+    self: true,
+    id: testProfile.id,
+    name: testProfile.displayName,
+    email: testProfile.emails[0],
+    avatarUrl: `/api/users/${testProfile.id}/avatar?v=${testProfile.updatedAt}`,
   },
-};
+];
 
-describeControlUiE2e("Control UI profile page mocked Gateway E2E", () => {
-  beforeAll(async () => {
-    if (!chromiumAvailable) {
-      throw new Error(
-        `Playwright Chromium is not installed or cannot start at ${chromiumExecutablePath}. Run \`pnpm --dir ui exec playwright install --with-deps chromium\`, or set OPENCLAW_UI_E2E_ALLOW_MISSING_CHROMIUM=1 only when intentionally skipping this lane.`,
+suite.define(() => {
+  async function openProfilePage(
+    page: Page,
+    methodResponses: Record<string, unknown> = {},
+    presenceUsers = testPresenceUsers,
+    openClawIdEnabled = false,
+  ) {
+    const scenario: ControlUiMockGatewayScenario = {
+      basePath,
+      presenceUsers,
+      featureMethods: [
+        ...defaultControlUiFeatureMethods,
+        ...(openClawIdEnabled ? ["openclawId.status", "openclawId.account"] : []),
+      ],
+      methodResponses: {
+        "users.self": { profile: testProfile },
+        "agents.list": {
+          defaultId: "clipper",
+          agents: [{ id: "clipper", name: "Clipper" }],
+        },
+        ...methodResponses,
+      },
+    };
+    const gateway = await installMockGateway(page, scenario);
+    if (openClawIdEnabled) {
+      await page.route("**" + CONTROL_UI_BOOTSTRAP_CONFIG_PATH, (route) =>
+        route.fulfill({
+          contentType: "application/json",
+          body: JSON.stringify({
+            ...createControlUiMockBootstrapConfig(scenario),
+            openclawIdEnabled: true,
+          }),
+        }),
       );
     }
-    server = await startControlUiE2eServer();
-    browser = await chromium.launch({ executablePath: chromiumExecutablePath });
-  });
-
-  afterAll(async () => {
-    await browser?.close();
-    await server?.close();
-  });
-
-  async function openProfilePage(page: Page) {
-    await installMockGateway(page, {
-      methodResponses: {
-        "usage.cost": usageCostResponse,
-        "sessions.usage": sessionsUsageResponse,
-      },
-    });
-    const response = await page.goto(`${server.baseUrl}settings/profile`);
+    const response = await page.goto(new URL(profilePath, suite.server.baseUrl).href);
     expect(response?.status()).toBe(200);
+    return gateway;
   }
 
-  it("renders hero identity, lifetime stats, heatmap, and insights", async () => {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    try {
-      await openProfilePage(page);
-
-      await page.locator(".profile-hero__name").waitFor({ timeout: 10_000 });
-      await expect(page.locator(".profile-hero__name").textContent()).resolves.toContain(
-        "OpenClaw",
+  it("shows the saved OpenClaw ID link over the tunnel without offering link changes", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const gateway = await openProfilePage(
+        page,
+        {
+          "openclawId.status": {
+            status: { state: "on" },
+            link: { linked: true, hostname: "studio-test.claws.example.test" },
+            channel: "tunnel",
+            accountSignIn: null,
+            remoteAccessSetup: null,
+            services: { issuerUrl: null, discoveryUrl: null, loaderDomain: null },
+          },
+          "openclawId.account": { linked: [{ email: "test@example.com", owner: true }] },
+        },
+        testPresenceUsers,
+        true,
       );
-      await expect(page.locator(".profile-hero__handle").textContent()).resolves.toContain("@main");
-      // No avatar configured: the lobster mascot fills in.
-      await page.locator(".profile-hero__avatar-mascot svg").waitFor({ timeout: 5_000 });
-      const chips = await page.locator(".profile-hero__chip").allTextContents();
-      expect(chips.some((chip) => chip.includes("In the reef since"))).toBe(true);
-      expect(chips.some((chip) => chip.includes("Whatsapp"))).toBe(true);
-
-      const statValues = await page.locator(".profile-stats .stat-value").allTextContents();
-      expect(statValues[0]?.trim()).toBe("2.8T");
-      expect(statValues[1]?.trim()).toBe("82.1B");
-      expect(statValues[2]?.trim()).toBe("59h 4m");
-      expect(statValues[3]?.trim()).toBe("3 days");
-
-      const cellCount = await page.locator(".profile-heatmap__svg rect").count();
-      expect(cellCount).toBe(52 * 7);
-
-      const insightValues = await page.locator(".profile-insights__value").allTextContents();
-      expect(insightValues[0]?.trim()).toBe("claude-opus-4-8");
-      expect(insightValues.some((value) => value.replace(/[^0-9]/gu, "") === "2787815")).toBe(true);
-
-      const toolNames = await page.locator(".profile-tools__name").allTextContents();
-      expect(toolNames.map((name) => name.trim())).toEqual(["exec", "browser", "message"]);
-    } finally {
-      await context.close();
-    }
+      const identity = page.locator("#settings-profile-identity");
+      await expect(identity.getByText("OpenClaw ID", { exact: true })).toBeVisible();
+      await expect(identity.getByText("Loading…", { exact: true })).toHaveCount(0);
+      await screenshot(page, "openclaw-id-tunnel.png");
+      await expect(identity).toContainText("test@example.com · Owner of studio");
+      await gateway.waitForRequest("openclawId.account", { match: { action: "link_status" } });
+      await expect(identity.getByRole("button", { name: "Unlink", exact: true })).toHaveCount(0);
+      await expect(
+        identity.getByRole("button", { name: "Link OpenClaw ID", exact: true }),
+      ).toHaveCount(0);
+      await expect(identity).not.toContainText("Link over a personal sign-in");
+    });
   });
 
-  it("keeps the loading note while a cold usage cache is still rebuilding", async () => {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    try {
-      await installMockGateway(page, {
-        methodResponses: {
-          "usage.cost": {
-            updatedAt: Date.now(),
-            days: 0,
-            daily: [],
-            totals: costTotals(0),
-            cacheStatus: { status: "refreshing", cachedFiles: 0, pendingFiles: 12, staleFiles: 0 },
-          },
-          "sessions.usage": { ...sessionsUsageResponse, sessions: [], totals: costTotals(0) },
-        },
+  it("wraps a long display name and email in both hero fields on narrow screens", async () => {
+    const longName = "Primaryuser".repeat(8);
+    const longEmail = "primaryuserprimaryuserprimaryuserprimaryuserprimaryuser@example.test";
+    await suite.withPage({ viewport: { width: 360, height: 800 } }, async ({ page }) => {
+      await openProfilePage(page, {
+        "users.self": { profile: { ...testProfile, displayName: longName, emails: [longEmail] } },
       });
-      const response = await page.goto(`${server.baseUrl}settings/profile`);
-      expect(response?.status()).toBe(200);
 
-      await page.locator(".profile-note").waitFor({ timeout: 10_000 });
-      // Zero totals with a refreshing cache must not claim a fresh shell.
-      await expect(page.locator(".profile-note .card-title").count()).resolves.toBe(0);
-      await expect(page.locator(".profile-note").textContent()).resolves.toContain(
-        "Diving for stats",
-      );
-    } finally {
-      await context.close();
-    }
+      const title = page.locator(".profile-hero__name");
+      const handle = page.locator(".profile-hero__handle");
+      await expect(title).toHaveText(longName);
+      await expect(handle).toContainText(longEmail);
+      for (const field of [title, handle]) {
+        await expect(field).toBeInViewport({ ratio: 1 });
+        expect(await field.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
+          true,
+        );
+      }
+      expect(
+        await page.locator("body").evaluate((element) => element.scrollWidth),
+      ).toBeLessThanOrEqual(360);
+    });
   });
 
-  it("shows the fresh-shell empty state when no tokens were spent", async () => {
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    try {
+  defineProfilePreferenceTests({
+    suite,
+    testProfile,
+    openProfilePage,
+    screenshot,
+    captureUiProof,
+    getProofDir: () => proofDir,
+  });
+
+  it("keeps keyboard editing and retry available after a rejected display-name save", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const gateway = await openProfilePage(page);
+      const input = page.getByRole("textbox", { name: "Display name", exact: true });
+      const save = page.locator(".identity-name-control button");
+      await expect(input).toBeEnabled();
+      await gateway.deferNext("users.setDisplayName");
+      await input.fill("Keyboard Draft");
+      await input.press("Enter");
+      const first = await gateway.waitForRequest("users.setDisplayName");
+      expect(first.params).toEqual({ profileId: testProfile.id, displayName: "Keyboard Draft" });
+      await expect(save).toBeDisabled();
+      await page.keyboard.press("Enter");
+      expect(await gateway.getRequests("users.setDisplayName")).toHaveLength(1);
+
+      await gateway.rejectDeferred("users.setDisplayName", {
+        message: "Synthetic profile name save rejected",
+      });
+      await expect(page.locator(".identity-error")).toContainText(
+        "Synthetic profile name save rejected",
+      );
+      await expect(save).toBeEnabled();
+      await expect(input).toHaveValue("Keyboard Draft");
+      await screenshot(page, "display-name-rejected.png");
+      await expect(input).toBeFocused();
+
+      await page.keyboard.press("End");
+      await page.keyboard.type(" retry");
+      await expect(input).toHaveValue("Keyboard Draft retry");
+      await gateway.deferNext("users.setDisplayName");
+      await page.keyboard.press("Enter");
+      const retry = await gateway.waitForRequest("users.setDisplayName", { after: 1 });
+      expect(retry.params).toEqual({
+        profileId: testProfile.id,
+        displayName: "Keyboard Draft retry",
+      });
+      const profile = { ...testProfile, displayName: "Keyboard Draft retry" };
+      await gateway.setMethodResponse("users.self", { profile });
+      await gateway.resolveDeferred("users.setDisplayName", { profile });
+      await expect(save).toHaveText("Save");
+      await expect(input).toHaveValue(profile.displayName);
+      await expect(save).toBeDisabled();
+      expect(await gateway.getRequests("users.setDisplayName")).toHaveLength(2);
+    });
+  });
+
+  it("shows the personal connection context without exposing credential fields", async () => {
+    await suite.withPage(undefined, async ({ page }) => {
+      await openProfilePage(page, { "users.authConnect.catalog": { providers: [] } });
+      const section = page.locator("section.settings-section", {
+        has: page.getByRole("heading", { name: "Saved accounts" }),
+      });
+      // Where a sign-in lands is read while signing in, not on every visit.
+      await expect(section.getByText("Person", { exact: true })).toHaveCount(0);
+      await section.getByRole("button", { name: "Add account" }).click();
+      const row = (title: string) =>
+        section.locator(".settings-row").filter({
+          has: page.locator(".settings-row__title", { hasText: new RegExp(`^${title}$`, "u") }),
+        });
+      await expect(row("Gateway")).toContainText(new URL(suite.server.baseUrl).host);
+      await expect(row("Person")).toContainText(testProfile.displayName);
+      await expect(section).toContainText("Sign-in saves an account for this person");
+      await expect(section.locator(".profile-auth-link-input")).toBeVisible();
+      await expect(section.locator('input[type="password"]')).toHaveCount(0);
+    });
+  });
+
+  it("shares one authenticated avatar between the sidebar and profile preview", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 800 } }, async ({ page }) => {
+      const el = (selector: string) => page.locator(selector);
+
+      await page.route(new URL(profilePath, suite.server.baseUrl).href, (route) =>
+        fulfillWithControlUiCsp(route),
+      );
+      const gatewayUrl = suite.server.baseUrl.replace(/^http/u, "ws").replace(/\/$/u, "");
+      await page.addInitScript((sameOriginGatewayUrl) => {
+        (
+          window as Window & {
+            ["__OPENCLAW_NATIVE_CONTROL_AUTH__"]?: { gatewayUrl: string; token: string };
+          }
+        )["__OPENCLAW_NATIVE_CONTROL_AUTH__"] = {
+          gatewayUrl: sameOriginGatewayUrl,
+          token: "test",
+        };
+      }, gatewayUrl);
+      const avatarRequests: Array<{ authorization?: string; url: string }> = [];
+      await page.route(`**/api/users/${testProfile.id}/avatar*`, async (route) => {
+        avatarRequests.push({
+          authorization: route.request().headers().authorization,
+          url: route.request().url(),
+        });
+        await route.fulfill({ body: avatarPng, contentType: "image/png", status: 200 });
+      });
       await installMockGateway(page, {
+        basePath,
+        presenceUsers: testPresenceUsers,
         methodResponses: {
-          "usage.cost": {
-            updatedAt: Date.now(),
-            days: 0,
-            daily: [],
-            totals: costTotals(0),
-          },
-          "sessions.usage": {
-            ...sessionsUsageResponse,
-            sessions: [],
-            totals: costTotals(0),
-          },
+          "users.self": { profile: testProfile },
         },
       });
-      const response = await page.goto(`${server.baseUrl}settings/profile`);
-      expect(response?.status()).toBe(200);
 
-      await page.locator(".profile-note .card-title").waitFor({ timeout: 10_000 });
-      await expect(page.locator(".profile-note .card-title").textContent()).resolves.toContain(
-        "A fresh shell",
+      const response = await page.goto(new URL(profilePath, suite.server.baseUrl).href);
+      expect(response?.status()).toBe(200);
+      expect(response?.headers()["content-security-policy"]).toContain(
+        "img-src 'self' data: blob:",
       );
-      await expect(page.locator(".profile-heatmap__svg").count()).resolves.toBe(0);
-    } finally {
-      await context.close();
-    }
+
+      const profileAvatar = el("#settings-profile-identity openclaw-viewer-avatar img");
+      await profileAvatar.waitFor({ timeout: 10_000 });
+      const imageUrl = await profileAvatar.getAttribute("src");
+      expect(imageUrl).toMatch(/^blob:/u);
+      await expect
+        .poll(() => profileAvatar.evaluate((image) => (image as HTMLImageElement).naturalWidth))
+        .toBe(1);
+      expect(
+        await profileAvatar.evaluate((image) =>
+          image.closest(".viewer-avatar")?.classList.contains("is-fallback"),
+        ),
+      ).toBe(false);
+
+      await page.getByRole("button", { name: "Back to app" }).click();
+      const sidebarAvatar = el(".sidebar-identity-card openclaw-viewer-avatar img");
+      await sidebarAvatar.waitFor({ timeout: 10_000 });
+      await expect.poll(() => avatarRequests.length).toBe(1);
+      expect(avatarRequests[0]).toEqual({
+        authorization: "Bearer e2e-device-token",
+        url: new URL(`${basePath}/api/users/${testProfile.id}/avatar?v=2`, suite.server.baseUrl)
+          .href,
+      });
+      expect(await sidebarAvatar.getAttribute("src")).toBe(imageUrl);
+      expect(
+        await sidebarAvatar.evaluate((image) =>
+          image.closest(".viewer-avatar")?.classList.contains("is-fallback"),
+        ),
+      ).toBe(false);
+    });
+  });
+
+  it("uploads an avatar through the keyboard-accessible chooser", async () => {
+    await suite.withPage(undefined, async ({ page }) => {
+      const revision = "uploaded-content-hash-png";
+      const gateway = await installMockGateway(page, {
+        basePath,
+        presenceUsers: testPresenceUsers,
+        deferredMethods: ["users.setAvatar"],
+        methodResponses: { "users.self": { profile: testProfile } },
+      });
+      await page.goto(new URL(profilePath, suite.server.baseUrl).href);
+      const chooser = page.locator(".identity-avatar-control > button");
+      await expect(chooser).toHaveAccessibleName("Choose image");
+      await expect(chooser).toBeEnabled();
+      await chooser.focus();
+      await expect(chooser).toBeFocused();
+      const [fileChooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        chooser.press("Enter"),
+      ]);
+      await fileChooser.setFiles({ name: "avatar.png", mimeType: "image/png", buffer: avatarPng });
+      const request = await gateway.waitForRequest("users.setAvatar");
+      expect(request.params).toMatchObject({ profileId: testProfile.id, mime: "image/png" });
+      await expect(chooser).toBeDisabled();
+      await expect
+        .poll(() => chooser.evaluate((element) => getComputedStyle(element).opacity))
+        .toBe("0.5");
+      await gateway.resolveDeferred("users.setAvatar", {
+        profile: { ...testProfile, avatarMime: "image/png", hasAvatar: true },
+        avatarRevision: revision,
+      });
+      await expect(chooser).toBeEnabled();
+    });
+  });
+  it("preserves a linked unavailable Discord account before an available unlinked account", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const gateway = await openProfilePage(page, {
+        "users.channelIdentity": {
+          status: "ready",
+          accounts: [
+            {
+              channelId: "discord",
+              label: "Discord",
+              accountId: "community",
+              available: true,
+              senderIds: [],
+            },
+            {
+              channelId: "discord",
+              label: "Discord",
+              accountId: "retained",
+              available: false,
+              senderIds: ["123456789012345678"],
+            },
+          ],
+        },
+      });
+      const discord = page.locator("#settings-profile-identity .settings-row").filter({
+        has: page.locator(".settings-row__title", { hasText: "Discord account" }),
+        hasNot: page.locator("openclaw-select-picker"),
+      });
+      const account = page.locator("openclaw-select-picker").filter({
+        has: page.getByRole("button", { name: /^Discord account:/u }),
+      });
+      await expect(discord).toContainText("Verified");
+      await expect(discord).toContainText("123456789012345678");
+      await expect(discord.getByRole("button", { name: "Disconnect", exact: true })).toBeEnabled();
+      await expect(account).toContainText("retained");
+      await screenshot(page, "30-linked-unavailable-initial.png");
+
+      await account.getByRole("button", { name: /^Discord account:/u }).click();
+      await account.getByRole("option", { name: "community", exact: true }).click();
+      await expect(discord).toContainText("Not connected");
+      await expect(discord.getByRole("button", { name: "Connect Discord" })).toBeEnabled();
+      await screenshot(page, "31-explicit-available-selection.png");
+      // A status refresh must not overwrite the person's explicit selection.
+      const beforeRefresh = (await gateway.getRequests("users.channelIdentity")).length;
+      await gateway.emitGatewayEvent("sessions.changed", { reason: "profile-identity" });
+      await expect
+        .poll(async () => (await gateway.getRequests("users.channelIdentity")).length)
+        .toBeGreaterThan(beforeRefresh);
+      await expect(account).toContainText("community");
+      await expect(discord.getByRole("button", { name: "Connect Discord" })).toBeEnabled();
+      expect(await gateway.getRequests("users.channelIdentity")).not.toHaveLength(0);
+      for (const request of await gateway.getRequests("users.channelIdentity")) {
+        expect(request.params).toMatchObject({ action: "status" });
+      }
+    });
+  });
+  it("links and disconnects Discord below linked emails without changing GitHub identity", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const account = {
+        channelId: "discord",
+        label: "Discord",
+        accountId: "team",
+        available: true,
+        senderIds: [] as string[],
+      };
+      const gateway = await openProfilePage(page, {
+        "users.channelIdentity": { status: "ready", accounts: [account] },
+      });
+      const rows = page.locator("#settings-profile-identity .settings-row");
+      const discord = rows.filter({
+        has: page.locator(".settings-row__title", { hasText: "Discord account" }),
+      });
+      await expect(discord.getByRole("button", { name: "Connect Discord" })).toBeEnabled();
+      const titles = await rows.locator(".settings-row__title").allTextContents();
+      expect(titles.indexOf("Discord account")).toBe(titles.indexOf("Linked emails") + 1);
+      expect(titles.indexOf("GitHub sign-in")).toBe(titles.indexOf("Discord account") + 1);
+      await screenshot(page, "20-discord-disconnected.png");
+      await page.context().route("https://discord.example/**", (route) =>
+        route.fulfill({
+          body: "Synthetic Discord consent — no live OAuth",
+          contentType: "text/plain",
+        }),
+      );
+      const afterStart = await gateway.deferNext("users.channelIdentity", { action: "start" });
+      await discord.getByRole("button", { name: "Connect Discord" }).click();
+      await gateway.waitForRequest("users.channelIdentity", {
+        match: { action: "start" },
+        after: afterStart,
+      });
+      await gateway.setMethodResponse("users.channelIdentity", {
+        status: "linked",
+        accounts: [{ ...account, senderIds: ["123456789012345678"] }],
+      });
+      await gateway.resolveDeferred("users.channelIdentity", {
+        status: "pending",
+        requestId: "test-request",
+        authorizationUrl: "https://discord.example/consent",
+      });
+      // Status, then the Discord ID as its identity, in the row itself.
+      await expect(discord).toContainText("Verified");
+      await expect(discord).toContainText("123456789012345678");
+      await expect(page.locator("#settings-profile-identity .settings-disclosure")).toHaveCount(0);
+      await screenshot(page, "21-discord-linked.png");
+      await gateway.setMethodResponse("users.channelIdentity", {
+        status: "ready",
+        accounts: [account],
+      });
+      await discord.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await expect(discord.getByRole("button", { name: "Connect Discord" })).toBeEnabled();
+      const afterError = await gateway.deferNext("users.channelIdentity", { action: "start" });
+      await discord.getByRole("button", { name: "Connect Discord" }).click();
+      await gateway.waitForRequest("users.channelIdentity", {
+        match: { action: "start" },
+        after: afterError,
+      });
+      await gateway.rejectDeferred("users.channelIdentity", {
+        code: "INVALID_REQUEST",
+        message: "Discord sign-in is unavailable. Try again.",
+      });
+      await expect(page.locator("#settings-profile-identity").getByRole("alert")).toContainText(
+        "Try again",
+      );
+      await screenshot(page, "22-discord-error.png");
+      expect(
+        await page.locator("body").evaluate((element) => element.scrollWidth),
+      ).toBeLessThanOrEqual(1280);
+    });
+  });
+  it("connects a channel account with a direct-message code and shows the new link", async () => {
+    await suite.withPage({ viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+      const slack = {
+        channelId: "slack",
+        label: "Slack",
+        accountId: "default",
+        available: false,
+        senderIds: [] as string[],
+      };
+      const telegram = {
+        channelId: "telegram",
+        label: "Telegram",
+        accountId: "default",
+        available: false,
+        senderIds: ["100000001"],
+      };
+      const gateway = await openProfilePage(page, {
+        "users.channelIdentity": { status: "ready", accounts: [slack, telegram] },
+      });
+      const section = page.locator("#settings-profile-identity");
+      const row = (title: string) =>
+        section.locator(".settings-row").filter({
+          has: page.locator(".settings-row__title", { hasText: new RegExp(`^${title}$`, "u") }),
+        });
+      await expect(row("Channel accounts")).toContainText("channel-owner authority");
+      await expect(row("Telegram")).toContainText("100000001");
+      await expect(
+        row("Telegram").getByRole("button", { name: "Remove Telegram link" }),
+      ).toBeEnabled();
+      await screenshot(page, "40-channel-accounts.png");
+
+      const afterCode = await gateway.deferNext("users.channelIdentity", { action: "code" });
+      await row("Slack").getByRole("button", { name: "Connect Slack" }).click();
+      await gateway.waitForRequest("users.channelIdentity", {
+        match: { action: "code", channelId: "slack", accountId: "default" },
+        after: afterCode,
+      });
+      await gateway.resolveDeferred("users.channelIdentity", {
+        status: "pending",
+        code: "ABCD-EFGH",
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      await expect(row("Slack")).toContainText("link ABCD-EFGH");
+      await expect(row("Slack").getByRole("button", { name: "Cancel" })).toBeEnabled();
+      await screenshot(page, "41-channel-code.png");
+
+      await gateway.setMethodResponse("users.channelIdentity", {
+        status: "ready",
+        accounts: [{ ...slack, senderIds: ["U0123456789"] }, telegram],
+      });
+      await gateway.emitGatewayEvent("sessions.changed", { reason: "profile-identity" });
+      await expect(row("Slack")).toContainText("U0123456789");
+      await expect(row("Slack")).not.toContainText("ABCD-EFGH");
+      await screenshot(page, "42-channel-linked.png");
+    });
   });
 });

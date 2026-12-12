@@ -1,808 +1,768 @@
 /* @vitest-environment jsdom */
 
-import { html, render } from "lit";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { GatewaySessionRow, ModelAuthStatusResult } from "../../api/types.ts";
-import { i18n, t } from "../../i18n/index.ts";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import type { GatewayBrowserClient } from "../../api/gateway.ts";
+import { t } from "../../i18n/index.ts";
+import { waitForSolid } from "../../test-helpers/solid-settle.ts";
 import {
-  getContextNoticeViewModel,
-  renderChatRunControls,
-  renderChatRunStatusIndicator,
-  renderCompactionIndicator,
-  renderContextNotice,
-  renderFallbackIndicator,
-  renderSideResult,
-  resetContextNoticeThemeCacheForTest,
-  type ChatRunControlsProps,
-} from "./components/chat-composer.ts";
+  createComposerContainer,
+  createComposerQuestionPrompt as questionPrompt,
+  createComposerProps as props,
+  findComposerButton as button,
+  resetComposerFixture,
+  renderComposerInto,
+} from "./chat-composer.test-support.ts";
+import { getChatComposerState } from "./components/chat-composer-state.ts";
+import { installChatComposerPickerDismissal } from "./components/chat-picker-overlay.ts";
+import type { ChatQuestionCard } from "./components/chat-question-card.ts";
+import type { ComposerDictationRecoveryTarget } from "./composer-dictation-recovery.ts";
+import { MockDictationAudioContext } from "./talk/input.test-support.ts";
+import * as realtimeTalkInput from "./talk/input.ts";
 
-vi.mock("../../components/icons.ts", () => ({
-  icons: {},
-}));
-
-vi.mock("../../components/markdown.ts", () => ({
-  toSanitizedMarkdownHtml: (value: string) => value,
-}));
-
-function createProps(overrides: Partial<ChatRunControlsProps> = {}): ChatRunControlsProps {
+const discoverRealtimeTalkInputsMock = vi.fn();
+const openMicrophoneMock = vi.fn();
+function renderComposer(overrides: Parameters<typeof props>[0], attached = false) {
+  const container = createComposerContainer();
+  if (attached) {
+    document.body.append(container);
+  }
+  const composerProps = props(overrides);
+  renderComposerInto(container, composerProps);
+  const query = container.querySelector.bind(container);
   return {
-    canAbort: false,
-    connected: true,
-    draft: "",
-    hasMessages: false,
-    isBusy: false,
-    sending: false,
-    onAbort: () => undefined,
-    onExport: () => undefined,
-    onNewSession: () => undefined,
-    onSend: () => undefined,
-    onStoreDraft: () => undefined,
-    ...overrides,
+    container,
+    props: composerProps,
+    query,
+    textarea: query<HTMLTextAreaElement>("textarea")!,
   };
 }
 
-function getButton(container: Element, selector: string): HTMLButtonElement {
-  const button = container.querySelector<HTMLButtonElement>(selector);
-  expect(button).toBeInstanceOf(HTMLButtonElement);
-  if (!(button instanceof HTMLButtonElement)) {
-    throw new Error(`Expected button matching ${selector}`);
-  }
-  return button;
+const microphoneGuidance =
+  "Waiting for microphone access. Bring this tab to the foreground and allow access if prompted.";
+const voiceButton = (container: Element) =>
+  button(container, t("chat.composer.dictationCapability"));
+
+async function mountTalk(
+  catalog: { transcription: { ready: boolean }; realtime?: { ready: boolean } },
+  overrides: Parameters<typeof props>[0],
+  session = false,
+) {
+  vi.useFakeTimers();
+  const addEventListener = vi.fn<GatewayBrowserClient["addEventListener"]>(() => () => undefined);
+  const request = vi.fn(async (method: string) => {
+    if (method === "talk.config") {
+      return { config: {} };
+    }
+    if (method === "talk.catalog") {
+      return catalog;
+    }
+    if (session) {
+      if (method === "talk.session.create") {
+        return {
+          sessionId: "dictation-1",
+          transcriptionSessionId: "dictation-1",
+          audio: { inputEncoding: "g711_ulaw", inputSampleRateHz: 8000 },
+        };
+      }
+      return { ok: true };
+    }
+    throw new Error(`unexpected request: ${method}`);
+  });
+  const view = renderComposer(
+    {
+      gatewayClient: {
+        request,
+        connected: true,
+        ...(session ? { addEventListener } : {}),
+      } as unknown as GatewayBrowserClient,
+      onToggleRealtimeTalk: vi.fn(),
+      ...overrides,
+    },
+    true,
+  );
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith("talk.catalog", { sessionKey: "main" }),
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  return { ...view, request, addEventListener };
 }
 
-describe("chat run controls", () => {
-  afterEach(async () => {
-    await i18n.setLocale("en");
+// Safari AutoFill reads a field's label element; with only aria-label it guesses the
+// field type from nearby transcript text and offers AutoFill Contact on iPhone.
+it("names the composer with a label element", () => {
+  const { textarea } = renderComposer({}, true);
+  expect(Array.from(textarea.labels ?? [], (label) => label.textContent)).toEqual([
+    t("chat.composer.composerInput"),
+  ]);
+});
+
+it("shares the active caret on input and selection-only changes", () => {
+  const draft = "First line\n😀 second line\nLast line  ";
+  const onTypingChange = vi.fn();
+  const { container, textarea } = renderComposer({ draft, onTypingChange });
+  document.body.append(container);
+  textarea.focus();
+  textarea.setSelectionRange(14, 14);
+  textarea.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  expect(onTypingChange).toHaveBeenLastCalledWith(true, draft, 14);
+  textarea.setSelectionRange(0, 5, "backward");
+  textarea.dispatchEvent(new Event("select"));
+  expect(onTypingChange).toHaveBeenLastCalledWith(true, draft, 0);
+  textarea.setSelectionRange(draft.length, draft.length);
+  textarea.dispatchEvent(new KeyboardEvent("keyup", { key: "End", bubbles: true }));
+  expect(onTypingChange).toHaveBeenLastCalledWith(true, draft, draft.length);
+});
+
+it.each([
+  { name: "Control+Enter", key: { ctrlKey: true } },
+  { name: "goal Enter", key: {}, goal: true },
+  { name: "slash argument Enter", key: {}, command: true },
+])("stops the submitted preview before $name dispatch", ({ key, goal, command }) => {
+  let draft = command ? "/tools c" : "A shared draft";
+  const onTypingChange = vi.fn();
+  let typingAtSubmit: unknown;
+  const submit = vi.fn(() => {
+    typingAtSubmit = onTypingChange.mock.lastCall;
   });
-
-  it("uses the primary action for voice when empty, send when composed, and stop while recording", () => {
-    const container = document.createElement("div");
-    const onToggleVoice = vi.fn();
-    const emptyProps = {
-      ...createProps({ showSecondary: false }),
-      onToggleVoice,
-    } as ChatRunControlsProps & {
-      onToggleVoice: () => void;
-    };
-
-    render(renderChatRunControls(emptyProps), container);
-
-    const voiceButton = getButton(container, 'button[aria-label="Start voice input"]');
-    expect(
-      container.querySelector(`button[aria-label="${t("chat.runControls.sendMessage")}"]`),
-    ).toBeNull();
-    voiceButton.click();
-    expect(onToggleVoice).toHaveBeenCalledTimes(1);
-
-    render(
-      renderChatRunControls({
-        ...emptyProps,
-        draft: "Send this",
-      }),
-      container,
-    );
-    expect(getButton(container, `button[aria-label="${t("chat.runControls.sendMessage")}"]`)).toBe(
-      container.querySelector(".chat-send-btn"),
-    );
-    expect(container.querySelector('button[aria-label="Start voice input"]')).toBeNull();
-
-    render(
-      renderChatRunControls({
-        ...emptyProps,
-        voiceActive: true,
-      } as ChatRunControlsProps & {
-        onToggleVoice: () => void;
-        voiceActive: boolean;
-      }),
-      container,
-    );
-    const stopVoiceButton = getButton(container, 'button[aria-label="Stop voice input"]');
-    expect(stopVoiceButton.classList.contains("chat-send-btn--voice-live")).toBe(true);
-    expect(stopVoiceButton.querySelector(".agent-chat__voice-activity")).not.toBeNull();
-    stopVoiceButton.click();
-    expect(onToggleVoice).toHaveBeenCalledTimes(2);
+  const { textarea } = renderComposer({
+    draft,
+    getDraft: () => draft,
+    onDraftChange: (next) => {
+      draft = next;
+    },
+    onTypingChange,
+    onSend: submit,
+    ...(goal
+      ? {
+          goalDraftMode: { action: "start" as const },
+          onGoalSubmit: async () => {
+            submit();
+            return true;
+          },
+        }
+      : {}),
   });
+  textarea.dispatchEvent(new InputEvent("beforeinput", { bubbles: true }));
+  textarea.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  expect(onTypingChange).toHaveBeenLastCalledWith(true, draft, textarea.selectionEnd);
+  textarea.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", ...key, bubbles: true, cancelable: true }),
+  );
+  expect(submit).toHaveBeenCalledOnce();
+  expect(typingAtSubmit).toEqual([false]);
+  expect(onTypingChange).toHaveBeenLastCalledWith(false);
+});
 
-  it("keeps attachment-only messages on the send action", () => {
-    const container = document.createElement("div");
-    render(
-      renderChatRunControls({
-        ...createProps({ showSecondary: false }),
-        hasAttachments: true,
-        onToggleVoice: () => undefined,
-      } as ChatRunControlsProps & {
-        hasAttachments: boolean;
-        onToggleVoice: () => void;
-      }),
-      container,
-    );
-
-    expect(
-      getButton(container, `button[aria-label="${t("chat.runControls.sendMessage")}"]`),
-    ).not.toBeNull();
-    expect(container.querySelector('button[aria-label="Start voice input"]')).toBeNull();
+it("labels the send action as Suggest and emits ephemeral typing state", () => {
+  const onTypingChange = vi.fn();
+  const { query, textarea } = renderComposer({
+    suggestionComposer: true,
+    draft: "Suggest this",
+    onTypingChange,
   });
+  expect(query(".agent-chat__control-label")?.textContent).toContain("Suggest");
+  expect(query<HTMLButtonElement>('button[aria-label="Add attachment"]')?.disabled).toBe(true);
 
-  it("keeps voice and generation stop actions available when both are active", () => {
-    const container = document.createElement("div");
-    const onAbort = vi.fn();
-    const onToggleVoice = vi.fn();
-    render(
-      renderChatRunControls(
-        createProps({
-          canAbort: true,
-          onAbort,
-          onToggleVoice,
-          voiceActive: true,
-        }),
-      ),
-      container,
-    );
+  textarea.value = "hello";
+  textarea.dispatchEvent(new InputEvent("beforeinput", { bubbles: true }));
+  textarea.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  textarea.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+  expect(onTypingChange).toHaveBeenNthCalledWith(1, true, "hello", 5);
+  expect(onTypingChange).toHaveBeenLastCalledWith(false);
+});
 
-    const stopVoiceButton = getButton(container, 'button[aria-label="Stop voice input"]');
-    const stopGenerationButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.stopGenerating")}"]`,
-    );
+beforeEach(() => {
+  onTestFinished(installChatComposerPickerDismissal(document));
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+  // ESM imports remain live when the composer was cached by another test file.
+  // Patch the shared dependencies instead of clearing isolate:false's registry.
+  vi.spyOn(realtimeTalkInput, "discoverRealtimeTalkInputs").mockImplementation(
+    discoverRealtimeTalkInputsMock,
+  );
+  vi.spyOn(realtimeTalkInput.RealtimeTalkInputOwner.prototype, "open").mockImplementation(
+    openMicrophoneMock,
+  );
+});
 
-    // Redesign guard: the two controls must stay visually distinct — a live
-    // waveform pill for voice and a single danger stop square for the run.
-    expect(stopVoiceButton.classList.contains("chat-send-btn--voice-live")).toBe(true);
-    expect(stopVoiceButton.classList.contains("chat-send-btn--stop")).toBe(false);
-    expect(stopGenerationButton.classList.contains("chat-send-btn--stop")).toBe(true);
-    expect(container.querySelectorAll(".chat-send-btn--stop")).toHaveLength(1);
-
-    stopVoiceButton.click();
-    stopGenerationButton.click();
-    expect(onToggleVoice).toHaveBeenCalledTimes(1);
-    expect(onAbort).toHaveBeenCalledTimes(1);
-  });
-
-  it("switches between idle and abort actions", () => {
-    const container = document.createElement("div");
-    const onAbort = vi.fn();
-    const onQueueSend = vi.fn();
-    const onQueueStoreDraft = vi.fn();
-    render(
-      renderChatRunControls(
-        createProps({
-          canAbort: true,
-          draft: " queue this ",
-          sending: true,
-          onAbort,
-          onSend: onQueueSend,
-          onStoreDraft: onQueueStoreDraft,
-        }),
-      ),
-      container,
-    );
-
-    const queueButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.queueMessage")}"]`,
-    );
-    const stopButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.stopGenerating")}"]`,
-    );
-    expect(queueButton.disabled).toBe(true);
-    expect(stopButton.getAttribute("aria-label")).toBe(t("chat.runControls.stopGenerating"));
-    stopButton.click();
-    expect(onAbort).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('button[aria-label="New session"]')).toBeNull();
-
-    const onNewSession = vi.fn();
-    const onSend = vi.fn();
-    const onStoreDraft = vi.fn();
-    render(
-      renderChatRunControls(
-        createProps({
-          draft: " run this ",
-          hasMessages: true,
-          onNewSession,
-          onSend,
-          onStoreDraft,
-        }),
-      ),
-      container,
-    );
-
-    const newSessionButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.newSession")}"]`,
-    );
-    expect(newSessionButton.getAttribute("aria-label")).toBe(t("chat.runControls.newSession"));
-    expect(newSessionButton.textContent).toContain("New session");
-    newSessionButton.click();
-    expect(onNewSession).toHaveBeenCalledTimes(1);
-
-    const sendButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.sendMessage")}"]`,
-    );
-    expect(sendButton.getAttribute("aria-label")).toBe(t("chat.runControls.sendMessage"));
-    expect(sendButton.textContent).toContain("Send");
-    sendButton.click();
-    expect(onStoreDraft).toHaveBeenCalledWith(" run this ");
-    expect(onSend).toHaveBeenCalledTimes(1);
-    expect(container.querySelector(".chat-send-btn--stop")).toBeNull();
-  });
-
-  it("queues draft text while an active run is abortable", () => {
-    const container = document.createElement("div");
-    const onSend = vi.fn();
-    const onStoreDraft = vi.fn();
-    render(
-      renderChatRunControls(
-        createProps({
-          canAbort: true,
-          draft: " follow up ",
-          onSend,
-          onStoreDraft,
-        }),
-      ),
-      container,
-    );
-
-    const queueButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.queueMessage")}"]`,
-    );
-    expect(queueButton.disabled).toBe(false);
-    queueButton.click();
-    expect(onStoreDraft).toHaveBeenCalledWith(" follow up ");
-    expect(onSend).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps Stop clickable while disconnected when a run is abortable", () => {
-    const container = document.createElement("div");
-    const onAbort = vi.fn();
-    render(
-      renderChatRunControls(
-        createProps({
-          canAbort: true,
-          connected: false,
-          onAbort,
-        }),
-      ),
-      container,
-    );
-
-    const stopButton = getButton(
-      container,
-      `button[aria-label="${t("chat.runControls.stopGenerating")}"]`,
-    );
-    expect(stopButton.disabled).toBe(false);
-    stopButton.click();
-    expect(onAbort).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders run-control labels from the active locale", async () => {
-    await i18n.setLocale("zh-CN");
-    const container = document.createElement("div");
-    render(renderChatRunControls(createProps({ hasMessages: true })), container);
-
-    expect(
-      getButton(container, `button[aria-label="${t("chat.runControls.newSession")}"]`).textContent,
-    ).toContain(t("chat.runControls.newSession"));
-    expect(
-      getButton(container, `button[aria-label="${t("chat.runControls.exportChat")}"]`).textContent,
-    ).toContain(t("chat.runControls.export"));
-    expect(
-      getButton(container, `button[aria-label="${t("chat.runControls.sendMessage")}"]`).textContent,
-    ).toContain(t("chat.runControls.send"));
-    expect(container.querySelector('button[aria-label="New session"]')).toBeNull();
+afterEach(async () => {
+  await resetComposerFixture(() => {
+    discoverRealtimeTalkInputsMock.mockReset();
+    openMicrophoneMock.mockReset();
   });
 });
 
-describe("chat status indicators", () => {
-  it("renders compact composer run statuses", () => {
-    const container = document.createElement("div");
-    const nowSpy = vi.spyOn(Date, "now");
-    try {
-      nowSpy.mockReturnValue(1_000);
-      render(renderChatRunStatusIndicator({ phase: "in-progress" }), container);
-      let indicator = container.querySelector(".agent-chat__run-status--in-progress");
-      expect(indicator?.textContent).toContain("In progress");
-      expect(indicator?.getAttribute("aria-label")).toBe("Run status: In progress");
-
-      render(
-        renderChatRunStatusIndicator({
-          phase: "done",
-          runId: "run-1",
-          sessionKey: "main",
-          occurredAt: 900,
-        }),
-        container,
-      );
-      indicator = container.querySelector(".agent-chat__run-status--done");
-      expect(indicator?.textContent).toContain("Done");
-
-      render(
-        renderChatRunStatusIndicator({
-          phase: "interrupted",
-          runId: "run-1",
-          sessionKey: "main",
-          occurredAt: 900,
-        }),
-        container,
-      );
-      indicator = container.querySelector(".agent-chat__run-status--interrupted");
-      expect(indicator?.textContent).toContain("Interrupted");
-
-      nowSpy.mockReturnValue(7_000);
-      render(
-        renderChatRunStatusIndicator({
-          phase: "done",
-          runId: "run-1",
-          sessionKey: "main",
-          occurredAt: 1_000,
-        }),
-        container,
-      );
-      expect(container.querySelector(".agent-chat__run-status--done")).toBeNull();
-    } finally {
-      nowSpy.mockRestore();
-    }
+it("keeps offline outbox rows editable across connection and sending updates", async () => {
+  const {
+    container,
+    query,
+    props: initial,
+  } = renderComposer({
+    draft: "A draft",
+    queue: [
+      { id: "a", text: "first", createdAt: 1, sendState: "waiting-idle" },
+      { id: "b", text: "second", createdAt: 2, sendState: "waiting-idle" },
+    ],
   });
-
-  it("renders compaction and fallback indicators while they are fresh", () => {
-    const container = document.createElement("div");
-    const nowSpy = vi.spyOn(Date, "now");
-    const renderIndicators = (
-      compactionStatus: Parameters<typeof renderCompactionIndicator>[0],
-      fallbackStatus: Parameters<typeof renderFallbackIndicator>[0],
-    ) => {
-      render(
-        html`${renderFallbackIndicator(fallbackStatus)}
-        ${renderCompactionIndicator(compactionStatus)}`,
-        container,
-      );
-    };
-
-    try {
-      nowSpy.mockReturnValue(1_000);
-      renderIndicators(
-        {
-          phase: "active",
-          runId: "run-1",
-          startedAt: 1_000,
-          completedAt: null,
-        },
-        {
-          selected: "fireworks/minimax-m2p5",
-          active: "deepinfra/moonshotai/Kimi-K2.5",
-          attempts: ["fireworks/minimax-m2p5: rate limit"],
-          occurredAt: 900,
-        },
-      );
-
-      let indicator = container.querySelector(".compaction-indicator--active");
-      expect(indicator?.textContent?.trim()).toBe("Compacting context...");
-      indicator = container.querySelector(".compaction-indicator--fallback");
-      expect(indicator?.textContent?.trim()).toBe(
-        "Fallback active: deepinfra/moonshotai/Kimi-K2.5",
-      );
-
-      renderIndicators(
-        {
-          phase: "complete",
-          runId: "run-1",
-          startedAt: 900,
-          completedAt: 900,
-        },
-        {
-          phase: "cleared",
-          selected: "fireworks/minimax-m2p5",
-          active: "fireworks/minimax-m2p5",
-          previous: "deepinfra/moonshotai/Kimi-K2.5",
-          attempts: [],
-          occurredAt: 900,
-        },
-      );
-      indicator = container.querySelector(".compaction-indicator--complete");
-      expect(indicator?.textContent?.trim()).toBe("Context compacted");
-      indicator = container.querySelector(".compaction-indicator--fallback-cleared");
-      expect(indicator?.textContent?.trim()).toBe("Fallback cleared: fireworks/minimax-m2p5");
-
-      nowSpy.mockReturnValue(20_000);
-      renderIndicators(
-        {
-          phase: "complete",
-          runId: "run-1",
-          startedAt: 0,
-          completedAt: 0,
-        },
-        {
-          selected: "fireworks/minimax-m2p5",
-          active: "deepinfra/moonshotai/Kimi-K2.5",
-          attempts: [],
-          occurredAt: 0,
-        },
-      );
-      expect(container.querySelector(".compaction-indicator--fallback")).toBeNull();
-      expect(container.querySelector(".compaction-indicator--complete")).toBeNull();
-    } finally {
-      nowSpy.mockRestore();
-    }
-  });
+  const assertState = (offline: boolean, sending: boolean) =>
+    expect([
+      query(".agent-chat__input--offline") !== null,
+      query(".chat-send-btn--sending") !== null,
+      query(".chat-queue__item--reconnect") !== null,
+    ]).toEqual([offline, sending, offline]);
+  await waitForSolid(() => expect(query(".chat-queue__item")).not.toBeNull());
+  assertState(false, false);
+  renderComposerInto(container, { ...initial, offline: true, sending: true });
+  assertState(true, true);
+  await waitForSolid(() =>
+    expect(container.querySelectorAll(".chat-queue__badge--reconnect")).toHaveLength(2),
+  );
+  renderComposerInto(container, { ...initial, offline: true });
+  assertState(true, false);
+  expect(query(".agent-chat__composer-status-band")).toBeNull();
+  expect(query<HTMLTextAreaElement>("textarea")?.disabled).toBe(false);
+  expect(button(container, t("chat.runControls.sendMessage")).disabled).toBe(false);
+  renderComposerInto(container, initial);
+  assertState(false, false);
 });
 
-describe("context notice", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    resetContextNoticeThemeCacheForTest();
+it("shows actionable connecting guidance in a visible status region", () => {
+  const { container, query } = renderComposer({
+    realtimeTalkActive: true,
+    realtimeTalkStatus: "connecting",
+    realtimeTalkDetail: microphoneGuidance,
+    onToggleRealtimeTalk: vi.fn(),
   });
+  const pending = query('.agent-chat__talk-status[role="status"]');
+  expect(pending?.textContent).toContain(microphoneGuidance);
+  expect(pending?.closest(".sr-only")).toBeNull();
+  expect(query('[role="alert"]')).toBeNull();
+  expect(button(container, t("chat.composer.stopVoiceInput")).disabled).toBe(false);
+});
 
-  it("treats unavailable provider usage as absent content", () => {
-    const container = document.createElement("div");
-    render(
-      renderContextNotice(undefined, 200_000, {
-        providerUsage: { modelAuthStatusResult: null },
-      }),
-      container,
-    );
+it("shows dictation starting at once and microphone guidance only when access is slow", async () => {
+  // Exercise the pending microphone phase with both lazy dictation modules already loaded.
+  await import("./components/composer-dictation-status.tsx");
+  await import("./composer-dictation-session.ts");
+  openMicrophoneMock.mockReturnValue(new Promise(() => {}));
+  const dismissRecovery = vi.fn();
+  const { container, query } = await mountTalk(
+    { transcription: { ready: true } },
+    {
+      realtimeTalkStatus: "error",
+      realtimeTalkDetail: "The selected microphone is unavailable",
+      onUseSystemDefaultMicrophone: vi.fn(),
+      onDismissRealtimeTalkError: dismissRecovery,
+    },
+    true,
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  voiceButton(container).click();
+  expect(dismissRecovery).toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(800);
+  expect(openMicrophoneMock).toHaveBeenCalledOnce();
+  const starting = query('.agent-chat__dictation-status[role="status"]');
+  expect(starting?.textContent).toBe(t("chat.composer.dictationStarting"));
+  expect(
+    starting?.querySelector('.agent-chat__voice-activity[data-status="connecting"]'),
+  ).not.toBeNull();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(query('.agent-chat__dictation-status[role="status"]')?.textContent).toBe(
+    microphoneGuidance,
+  );
+});
 
-    expect(container.querySelector(".context-usage")).toBeNull();
-
-    const session: GatewaySessionRow = {
-      key: "main",
-      kind: "direct",
-      updatedAt: null,
-      totalTokens: 46_000,
-      contextTokens: 200_000,
-    };
-    render(
-      renderContextNotice(session, 200_000, {
-        providerUsage: { modelAuthStatusResult: null },
-      }),
-      container,
-    );
-    expect(container.querySelector(".context-usage")).not.toBeNull();
-    expect(container.querySelector(".context-usage__plan-header")).toBeNull();
+it("clears a live whitespace draft when the last rendered draft was already empty", () => {
+  let currentDraft = "  \n  ";
+  const onDraftChange = vi.fn((next: string) => {
+    currentDraft = next;
   });
-
-  it("keeps provider usage available before context token metrics arrive", () => {
-    const container = document.createElement("div");
-    render(
-      renderContextNotice(undefined, 200_000, {
-        providerUsage: {
-          basePath: "/rosita",
-          modelAuthStatusResult: {
-            ts: Date.now(),
-            providers: [
-              {
-                provider: "openai",
-                displayName: "OpenAI",
-                status: "ok",
-                profiles: [{ profileId: "openai", type: "oauth", status: "ok" }],
-                usage: { providerId: "openai", windows: [{ label: "Week", usedPercent: 72 }] },
-              },
-            ],
-          },
-        },
-      }),
-      container,
-    );
-
-    const context = container.querySelector<HTMLElement>(".context-ring");
-    expect(context).toBeInstanceOf(HTMLElement);
-    expect(context?.getAttribute("aria-label")).toBe("Usage Remaining");
-    expect(context?.querySelector(".context-ring__detail")).toBeNull();
-    expect(container.querySelector(".context-usage__bar")).toBeNull();
-    expect(container.querySelector(".context-usage__stats")).toBeNull();
-    const planHeader = container.querySelector(".context-usage__plan-header");
-    expect(planHeader?.textContent?.replace(/\s+/g, " ").trim()).toBe("Plan usage");
-    const usageLink = container.querySelector<HTMLAnchorElement>(
-      ".context-usage__popover [data-chat-provider-usage='true']",
-    );
-    expect(usageLink?.getAttribute("href")).toBe("/rosita/usage");
-    const limitRow = container.querySelector(".context-usage__limit");
-    expect(limitRow?.textContent?.replace(/\s+/g, " ").trim()).toBe("Weekly · all models 72%");
-    const limitFill = container.querySelector<HTMLElement>(".context-usage__limit-bar span");
-    expect(limitFill?.style.width).toBe("72%");
-
-    render(renderContextNotice(undefined, 200_000), container);
-    expect(container.querySelector(".context-usage")).toBeNull();
+  const { textarea } = renderComposer({
+    draft: "",
+    getDraft: () => currentDraft,
+    onDraftChange,
   });
+  textarea.value = currentDraft;
+  textarea.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
 
-  it("shows plan windows and hides cost sections for subscription-billed sessions", () => {
-    // Single shared timestamp: both auth rows must dedupe to one group, and the
-    // 45s pad keeps formatQuotaReset at exactly "2h" despite wall-clock drift.
-    const fiveHourReset = Date.now() + 2 * 3_600_000 + 45_000;
-    const authStatus: ModelAuthStatusResult = {
-      ts: Date.now(),
-      providers: [
-        {
-          provider: "anthropic",
-          displayName: "Claude",
-          status: "ok",
-          profiles: [{ profileId: "anthropic:oauth", type: "oauth", status: "ok" }],
-          usage: {
-            providerId: "anthropic",
-            plan: "Max (20x)",
-            windows: [
-              { label: "5h", usedPercent: 22, resetAt: fiveHourReset },
-              { label: "Week", usedPercent: 25 },
-              { label: "Fable", usedPercent: 92 },
-            ],
-            billing: [{ type: "budget", used: 157.85, limit: 400, unit: "USD" }],
-          },
-        },
-        {
-          provider: "claude-cli",
-          displayName: "Claude",
-          status: "ok",
-          profiles: [{ profileId: "claude-cli", type: "oauth", status: "ok" }],
-          usage: {
-            providerId: "anthropic",
-            plan: "Max (20x)",
-            windows: [
-              { label: "5h", usedPercent: 22, resetAt: fiveHourReset },
-              { label: "Week", usedPercent: 25 },
-              { label: "Fable", usedPercent: 92 },
-            ],
-            billing: [{ type: "budget", used: 157.85, limit: 400, unit: "USD" }],
-          },
-        },
-      ],
-    };
-    const session: GatewaySessionRow = {
-      key: "main",
-      kind: "direct",
-      updatedAt: null,
-      inputTokens: 2,
-      outputTokens: 3,
-      totalTokens: 78_700,
-      contextTokens: 1_000_000,
-      estimatedCostUsd: 0.02,
-      model: "claude-fable-5",
-      // sessions.list canonicalizes CLI aliases (claude-cli -> anthropic); the
-      // popover must match plan usage through usage.providerId, not the auth
-      // row's provider id.
-      modelProvider: "anthropic",
-    };
-    const container = document.createElement("div");
-    render(
-      renderContextNotice(session, 1_000_000, {
-        // Trailing user turn: no assistant cost stats to fall back on.
-        messages: [{ role: "user", content: "hi" }],
-        providerUsage: { modelAuthStatusResult: authStatus },
-      }),
-      container,
+  expect([currentDraft, textarea.value]).toEqual(["", ""]);
+  expect(onDraftChange).toHaveBeenLastCalledWith("", undefined);
+  expect(textarea.matches(":placeholder-shown")).toBe(true);
+});
+
+it.each([true, false])(
+  "keeps the unsaved row edit visible and cancellable (source retained: %s)",
+  async (retained) => {
+    const onCancel = vi.fn();
+    const source = { id: "queued", text: "original queued text", createdAt: 1 };
+    const { query } = renderComposer({
+      draft: "select this composer text",
+      queue: retained ? [source] : [],
+      queuedEdit: {
+        editingId: "queued",
+        editingText: "unsaved queued edit",
+        source,
+        onCancel,
+      },
+    });
+    const editor = () => query<HTMLTextAreaElement>(".chat-queue__edit-input");
+    await waitForSolid(() => expect(editor()?.value).toBe("unsaved queued edit"));
+    query(".agent-chat__composer-combobox textarea")?.dispatchEvent(
+      new MouseEvent("dblclick", { bubbles: true }),
     );
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(editor()?.value).toBe("unsaved queued edit");
+    editor()?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    expect(onCancel).toHaveBeenCalledOnce();
+  },
+);
 
-    // Identical usage exposed via anthropic + claude-cli rows collapses to one group.
-    expect(container.querySelectorAll(".context-usage__plan-header")).toHaveLength(1);
-    expect(container.querySelector(".context-usage__plan-badge")?.textContent).toBe("Max (20x)");
-    const rows = [...container.querySelectorAll(".context-usage__limit")].map((row) =>
-      row.textContent?.replace(/\s+/g, " ").trim(),
-    );
-    expect(rows).toEqual([
-      "5-hour limit Resets 2h 22%",
-      "Weekly · all models 25%",
-      "Fable 92%",
-      "Usage credits $157.85 of $400.00",
-    ]);
-    const fills = [...container.querySelectorAll<HTMLElement>(".context-usage__limit-bar span")];
-    expect(fills.map((fill) => fill.style.width)).toEqual(["22%", "25%", "92%", "39%"]);
-    expect(fills[2]?.classList.contains("context-usage__limit-fill--danger")).toBe(true);
+it("releases layout observation when a banner replaces the input", async () => {
+  vi.useFakeTimers();
+  const { container, props: initial } = renderComposer({}, true);
+  const input = container.querySelector<HTMLElement>(".agent-chat__input")!;
+  let top = 100;
+  vi.spyOn(input, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, top, 400, 48));
+  window.dispatchEvent(new Event("resize"));
+  await vi.advanceTimersByTimeAsync(20);
+  expect(input.style.getPropertyValue("--chat-composer-popover-max-height")).toBe("72px");
 
-    // Subscription-billed: token stats stay, dollar estimates disappear.
-    expect(container.querySelector(".context-usage__stats")).not.toBeNull();
-    expect(container.querySelector(".context-usage__stats--cost")).toBeNull();
-    expect(container.textContent).not.toContain("Est. cost");
+  renderComposerInto(container, {
+    ...initial,
+    disabledBanner: { kind: "composer-replacement", text: "This session is archived." },
   });
+  expect(container.querySelector(".agent-chat__input")).toBeNull();
+  top = 200;
+  window.dispatchEvent(new Event("resize"));
+  await vi.advanceTimersByTimeAsync(20);
+  expect(input.style.getPropertyValue("--chat-composer-popover-max-height")).toBe("72px");
 
-  it("renders persistent fresh context usage and keeps high-usage warning behavior", () => {
-    const container = document.createElement("div");
-    vi.spyOn(window, "getComputedStyle").mockReturnValue({
-      getPropertyValue: (name: string) =>
-        name === "--warn" ? "#010203" : name === "--danger" ? "#040506" : "",
-    } as CSSStyleDeclaration);
-    resetContextNoticeThemeCacheForTest();
+  renderComposerInto(container, initial);
+  const replacement = container.querySelector<HTMLElement>(".agent-chat__input")!;
+  expect(replacement).not.toBe(input);
+  vi.spyOn(replacement, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 300, 400, 48));
+  window.dispatchEvent(new Event("resize"));
+  await vi.advanceTimersByTimeAsync(20);
+  expect(replacement.style.getPropertyValue("--chat-composer-popover-max-height")).toBe("272px");
+  expect(input.style.getPropertyValue("--chat-composer-popover-max-height")).toBe("72px");
+});
 
-    const lowUsageSession: GatewaySessionRow = {
-      key: "main",
-      kind: "direct",
-      updatedAt: null,
-      inputTokens: 757_300,
-      totalTokens: 46_000,
-      contextTokens: 200_000,
-      estimatedCostUsd: 0.007725,
-      model: "gpt-5.5",
-      modelProvider: "openai",
-    };
-    const providerCostMessages = [
-      { role: "assistant", cost: { input: 99, output: 99 } },
-      { role: "user", content: "Current turn" },
+it("replaces the composer with the archived-session notice", async () => {
+  const onAction = vi.fn();
+  const onAbort = vi.fn();
+  const { query } = renderComposer({
+    canSend: false,
+    canAbort: true,
+    onAbort,
+    gatewayQuestionPrompts: [{ ...questionPrompt("pending", "Continue?"), sessionKey: "main" }],
+    messages: [
       {
         role: "assistant",
-        model: "openrouter/auto",
-        responseModel: "gpt-5.5",
-        cost: { input: 0.001225, output: 0.006, cacheRead: 0.0005, cacheWrite: 0 },
-      },
-    ];
-    const lowUsage = getContextNoticeViewModel(lowUsageSession, 200_000);
-    if (!lowUsage) {
-      throw new Error("expected low usage context notice");
-    }
-    expect(lowUsage.pct).toBe(23);
-    expect(lowUsage.detail).toBe("46k / 200k");
-    expect(lowUsage.input).toBe(757_300);
-    expect(lowUsage.output).toBeNull();
-    expect(lowUsage.cost).toBe(0.007725);
-    expect(lowUsage.warning).toBe(false);
-    expect(lowUsage.compactRecommended).toBe(false);
-    render(
-      renderContextNotice(lowUsageSession, 200_000, { messages: providerCostMessages }),
-      container,
-    );
-    const lowNotice = container.querySelector<HTMLElement>(".context-ring");
-    expect(lowNotice).toBeInstanceOf(HTMLElement);
-    expect([...lowNotice!.classList]).toEqual(["context-ring"]);
-    expect(lowNotice!.textContent?.replace(/\s+/gu, " ").trim()).toBe("23%");
-    expect(lowNotice!.querySelector(".context-ring__detail")).toBeNull();
-    expect(lowNotice!.getAttribute("aria-label")).toBe("Session context usage: 46k of 200k (23%)");
-    expect(lowNotice!.tagName.toLowerCase()).toBe("summary");
-    const usageDetails = container.querySelector<HTMLDetailsElement>(".context-usage details");
-    expect(usageDetails?.open).toBe(false);
-    lowNotice!.click();
-    expect(usageDetails?.open).toBe(true);
-    expect(
-      container.querySelector(".context-usage__popover")?.textContent?.replace(/\s+/gu, " ").trim(),
-    ).toBe(
-      "Context window 46k / 200k · 23% Latest run tokens Input 757.3k Output — Est. cost $0.0077 Cost by Type Input $0.0012 Output $0.0060 Cache Read $0.0005 Cache Write $0.00 Provider: openai Model: gpt-5.5",
-    );
-    expect(
-      container.querySelectorAll(".context-usage__stats:not(.context-usage__stats--cost) > div"),
-    ).toHaveLength(3);
-    expect(container.querySelectorAll(".context-usage__stats--cost > div")).toHaveLength(4);
-    render(
-      renderContextNotice(lowUsageSession, 200_000, {
-        messages: [...providerCostMessages, { role: "user", content: "Steer before response" }],
-      }),
-      container,
-    );
-    expect(container.querySelector(".context-usage__stats--cost")).toBeNull();
-    const lowFill = lowNotice!.querySelector(".context-ring__fill");
-    expect(lowFill?.tagName.toLowerCase()).toBe("circle");
-    // 23% of the 40.84 circumference stays hidden via dashoffset.
-    expect(Number.parseFloat(lowFill?.getAttribute("stroke-dashoffset") ?? "")).toBeCloseTo(
-      40.84 * 0.77,
-      1,
-    );
-    render(renderContextNotice({ ...lowUsageSession, estimatedCostUsd: 0 }, 200_000), container);
-    expect(container.querySelector(".context-usage__stats")?.textContent).toContain("$0.00");
-
-    const session: GatewaySessionRow = {
-      key: "main",
-      kind: "direct",
-      updatedAt: null,
-      inputTokens: 757_300,
-      totalTokens: 190_000,
-      contextTokens: 200_000,
-    };
-    render(renderContextNotice(session, 200_000), container);
-
-    expect(getContextNoticeViewModel(session, 200_000)?.compactRecommended).toBe(true);
-    const notice = container.querySelector<HTMLElement>(".context-ring");
-    expect(notice).toBeInstanceOf(HTMLElement);
-    expect(notice!.textContent?.replace(/\s+/gu, " ").trim()).toBe("95%");
-    expect([...notice!.classList]).toEqual(["context-ring", "context-ring--warning"]);
-    expect(notice!.getAttribute("aria-label")).toBe("Session context usage: 190k of 200k (95%)");
-    const usage = container.querySelector<HTMLElement>(".context-usage");
-    expect(usage!.style.getPropertyValue("--ctx-color")).toBe("rgb(4, 5, 6)");
-    expect(usage!.style.getPropertyValue("--ctx-bg")).toBe("rgba(4, 5, 6, 0.15999999999999998)");
-    expect(container.querySelectorAll(".context-usage__stats > div")).toHaveLength(2);
-
-    const onCompact = vi.fn();
-    render(renderContextNotice(session, 200_000, { onCompact }), container);
-    const compactButton = getButton(container, ".context-ring__action");
-    expect(compactButton.textContent?.trim()).toBe("Compact");
-    compactButton.click();
-    expect(onCompact).toHaveBeenCalledTimes(1);
-
-    expect(
-      getContextNoticeViewModel(
-        {
-          key: "main",
-          kind: "direct",
-          updatedAt: null,
-          inputTokens: 500_000,
-          contextTokens: 200_000,
+        openclawAsyncDelivery: {
+          itemId: "audience",
+          questions: [{ title: "Which audience?" }],
         },
-        200_000,
-      ),
-    ).toBeNull();
-    const staleSession: GatewaySessionRow = {
-      key: "main",
-      kind: "direct",
-      updatedAt: null,
-      totalTokens: 190_000,
-      totalTokensFresh: false,
-      contextTokens: 200_000,
-    };
-    expect(getContextNoticeViewModel(staleSession, 200_000)).toMatchObject({
-      pct: 95,
-      detail: "~190k / 200k",
-      approximate: true,
-      warning: false,
-      compactRecommended: false,
+      },
+    ],
+    onAsyncQuestionSubmit: vi.fn(async () => true),
+    disabledBanner: {
+      kind: "composer-replacement",
+      text: "This session is archived. Unarchive it to continue the conversation.",
+      actionLabel: "Unarchive",
+      onAction,
+    },
+  });
+
+  await waitForSolid(() =>
+    expect(query(".agent-chat__disabled-banner")?.textContent).toContain(
+      "This session is archived.",
+    ),
+  );
+  const banner = query(".agent-chat__disabled-banner");
+  expect(
+    query(
+      ".agent-chat__input, textarea, openclaw-chat-question-panel, .agent-chat__typing-indicator--outside",
+    ),
+  ).toBeNull();
+  banner?.querySelector<HTMLButtonElement>("button")?.click();
+  expect(onAction).toHaveBeenCalledOnce();
+  const stop = query<HTMLButtonElement>(`[aria-label="${t("chat.runControls.stop")}"]`);
+  expect(stop).not.toBeNull();
+  stop?.click();
+  expect(onAbort).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["read-only", "This session is read-only.", false],
+  ["placement", "Preparing workspace…", true],
+] as const)("shows the %s reason beside a disabled draft", (_name, reason, busy) => {
+  const { query } = renderComposer({
+    canSend: false,
+    disabledReason: reason,
+    draft: "Keep this draft",
+    ...(busy
+      ? { disabledReasonTone: "info" as const, disabledReasonBusy: true }
+      : { offline: true }),
+  });
+  expect(query("textarea")).toMatchObject({ disabled: true });
+  expect(query(`button[aria-label="${t("chat.composer.dismissVoiceInputError")}"]`)).toBeNull();
+  if (busy) {
+    expect(query(".agent-chat__input")?.getAttribute("aria-busy")).toBe("true");
+    const status = query('.agent-chat__composer-status[data-tone="info"]');
+    expect(status?.textContent).toContain(reason);
+    expect(status?.querySelector(".btn__spinner")).not.toBeNull();
+  } else {
+    expect(query(".agent-chat__composer-status-band")?.textContent).toContain(reason);
+    expect(query(".agent-chat__disabled-banner")).toBeNull();
+    expect(query(".agent-chat__input")).not.toBeNull();
+  }
+});
+
+it("keeps send and dictation distinct for attachment-only drafts", () => {
+  const onSend = vi.fn();
+  const onToggleRealtimeTalk = vi.fn();
+  const { container } = renderComposer({
+    attachments: [{ id: "image-1", mimeType: "image/png", fileName: "proof.png" }],
+    onSend,
+    onToggleRealtimeTalk,
+  });
+
+  button(container, t("chat.runControls.sendMessage")).click();
+  expect(onSend).toHaveBeenCalledOnce();
+  expect(onToggleRealtimeTalk).not.toHaveBeenCalled();
+  expect(voiceButton(container)).not.toBeNull();
+});
+
+it.each(["insert", "dismiss"])(
+  "offers recovered dictation without typing or sending (%s)",
+  async (action) => {
+    const recording = { recordingId: "recording", text: "Recovered notes" };
+    let pending = true;
+    const request = vi.fn(async (_method: string) => ({ status: "ready", text: recording.text }));
+    const restore = vi.fn<ComposerDictationRecoveryTarget["commit"]>(async (_id, prepare) => {
+      if (prepare("A typed draft")) {
+        pending = false;
+        return "saved";
+      }
+      return undefined;
     });
-    render(renderContextNotice(staleSession, 200_000, { onCompact }), container);
-    const staleNotice = container.querySelector<HTMLElement>(".context-ring");
-    expect(staleNotice?.textContent?.trim()).toBe("~95%");
-    expect(staleNotice?.classList.contains("context-ring--warning")).toBe(false);
-    expect(staleNotice?.getAttribute("aria-label")).toBe(
-      "Session context usage: ~190k of 200k (~95%)",
+    const discard = vi.fn(async () => {
+      pending = false;
+      return true;
+    });
+    const onSend = vi.fn();
+    const onTypingChange = vi.fn();
+    const onDraftChange = vi.fn();
+    const view = renderComposer(
+      {
+        draft: "A typed draft",
+        gatewayClient: {
+          request,
+          connected: true,
+          connectionGeneration: 1,
+        } as unknown as GatewayBrowserClient,
+        dictationRecovery: {
+          sessionId: "session-id",
+          scopeIdentity: "scope",
+          list: async () => (pending ? [recording.recordingId] : []),
+          track: async () => true,
+          commit: restore,
+          discard,
+        },
+        onSend,
+        onTypingChange,
+        onDraftChange,
+      },
+      true,
     );
-    expect(container.querySelector(".context-ring__action")).toBeNull();
+    getChatComposerState(view.props.paneId).updatePresentation((current) => {
+      current.dictationError = t("chat.composer.dictationDisconnected");
+    });
+    const insertButton = () =>
+      Array.from(view.container.querySelectorAll("button")).find(
+        (candidate) =>
+          candidate.textContent?.trim() === t("chat.composer.dictationInsertRecovered"),
+      );
+    await vi.waitFor(() => expect(insertButton()).toBeDefined());
+    expect(request).toHaveBeenCalledWith("talk.dictation.recovery", {
+      sessionKey: "main",
+      recordingId: recording.recordingId,
+    });
+    expect(view.textarea.value).toBe("A typed draft");
+    expect(onDraftChange).not.toHaveBeenCalled();
+    expect(view.container.textContent).toContain(t("chat.composer.dictationRecovered"));
+    expect(view.container.textContent).not.toContain(t("chat.composer.dictationDisconnected"));
+
+    view.textarea.focus();
+    onTypingChange.mockClear();
+    if (action === "insert") {
+      const pointerFocus = new MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      });
+      insertButton()?.dispatchEvent(pointerFocus);
+      expect(pointerFocus.defaultPrevented).toBe(true);
+      insertButton()?.click();
+    } else {
+      const dismiss = Array.from(view.container.querySelectorAll("button")).find(
+        (candidate) => candidate.textContent?.trim() === t("common.dismiss"),
+      );
+      expect(dismiss).toBeDefined();
+      dismiss?.click();
+    }
+    await vi.waitFor(() => expect(insertButton()).toBeUndefined());
+    expect(view.container.textContent).not.toContain(t("chat.composer.dictationRecovered"));
+    expect(restore.mock.calls.map(([id, prepare]) => [id, prepare("A typed draft")])).toEqual(
+      action === "insert"
+        ? [
+            [recording.recordingId, undefined],
+            [recording.recordingId, "A typed draft\n\nRecovered notes"],
+          ]
+        : [[recording.recordingId, undefined]],
+    );
+    if (action === "dismiss") {
+      expect(discard).toHaveBeenCalledExactlyOnceWith(recording.recordingId);
+    } else {
+      expect(discard).not.toHaveBeenCalled();
+      expect(view.container.textContent).not.toContain(t("chat.composer.dictationDisconnected"));
+    }
+    expect(
+      request.mock.calls.filter(([method]) => method === "talk.dictation.recovery"),
+    ).toHaveLength(1);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onTypingChange).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps the dictation button stable when tapped and blocks Talk while recording", async () => {
+  const processor = vi.spyOn(MockDictationAudioContext.prototype, "createScriptProcessor");
+  openMicrophoneMock.mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] });
+  vi.stubGlobal("AudioContext", MockDictationAudioContext);
+  const { container, query, request } = await mountTalk(
+    { realtime: { ready: true }, transcription: { ready: true } },
+    {},
+    true,
+  );
+  const talk = () => query(`button[aria-label="${t("chat.composer.realtimeTalkCapability")}"]`);
+  expect(talk()).not.toBeNull();
+  const mic = voiceButton(container);
+  mic.click();
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith("talk.session.create", expect.anything()),
+  );
+  expect(button(container, t("chat.composer.dictationStopAndKeep"))).toBe(mic);
+  expect(talk()).toBeNull();
+  await vi.waitFor(() => expect(processor).toHaveBeenCalledOnce());
+  expect(query(".agent-chat__dictation-phase--listening")).toBeNull();
+  processor.mock.results[0]?.value.onaudioprocess?.({
+    inputBuffer: { getChannelData: () => new Float32Array(4096) },
+  });
+  await vi.waitFor(() => expect(query(".agent-chat__dictation-phase--listening")).not.toBeNull());
+});
+
+it.each([
+  {
+    partial: "new words",
+    expectedDraft: "Before new words after",
+    recovery: "Text kept in your draft.",
+  },
+  {
+    partial: "",
+    expectedDraft: "Before after",
+    recovery: "Check microphone access and transcription settings, then try again.",
+  },
+])(
+  "reports what happened to the draft when dictation fails after partial %j",
+  async ({ partial, expectedDraft, recovery }) => {
+    const processor = vi.spyOn(MockDictationAudioContext.prototype, "createScriptProcessor");
+    openMicrophoneMock.mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] });
+    vi.stubGlobal("AudioContext", MockDictationAudioContext);
+    let draft = "Before after";
+    const onSend = vi.fn();
+    const { container, query, textarea, addEventListener } = await mountTalk(
+      { transcription: { ready: true } },
+      {
+        draft,
+        getDraft: () => draft,
+        onDraftChange: (value) => {
+          draft = value;
+        },
+        onSend,
+      },
+      true,
+    );
+    textarea.setSelectionRange(6, 6);
+    voiceButton(container).click();
+    await vi.waitFor(() => expect(processor).toHaveBeenCalledOnce());
+    processor.mock.results[0]?.value.onaudioprocess?.({
+      inputBuffer: { getChannelData: () => new Float32Array(4096) },
+    });
+    await vi.waitFor(() => expect(query(".agent-chat__dictation-phase--listening")).not.toBeNull());
+    const event = (payload: Record<string, unknown>) => {
+      for (const [listener] of addEventListener.mock.calls) {
+        listener({
+          type: "event",
+          event: "talk.event",
+          payload: { transcriptionSessionId: "dictation-1", ...payload },
+        });
+      }
+    };
+    if (partial) {
+      event({ type: "partial", text: partial });
+      await vi.waitFor(() => expect(textarea.value).toBe(expectedDraft));
+    }
+    expect(draft).toBe("Before after");
+    event({ type: "error", message: "Local transcription failed." });
+    await vi.waitFor(() => expect(draft).toBe(expectedDraft));
+    expect(textarea.value).toBe(expectedDraft);
+    expect(textarea.readOnly).toBe(false);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(query('.agent-chat__composer-status-band[role="alert"]')?.textContent).toBe(
+      "Local transcription failed. " + recovery,
+    );
+  },
+);
+
+it("does not discover microphones or start Talk when dictation is unavailable", async () => {
+  const onToggleRealtimeTalk = vi.fn();
+  const { container, query } = await mountTalk(
+    { realtime: { ready: true }, transcription: { ready: false } },
+    { onToggleRealtimeTalk },
+  );
+  const microphone = voiceButton(container);
+  microphone.click();
+  await vi.advanceTimersByTimeAsync(0);
+  const dropdown = query(".chat-talk-input-picker");
+  expect(dropdown?.hasAttribute("open")).toBe(false);
+  expect(discoverRealtimeTalkInputsMock).not.toHaveBeenCalled();
+
+  expect(onToggleRealtimeTalk).not.toHaveBeenCalled();
+});
+
+it("shows an actionable error status and returns the microphone to idle on startup failure", async () => {
+  openMicrophoneMock.mockRejectedValue(new DOMException("blocked", "NotAllowedError"));
+  // Dictation claims its Gateway session before the microphone opens.
+  const { container, query } = await mountTalk(
+    { realtime: { ready: true }, transcription: { ready: true } },
+    {},
+    true,
+  );
+
+  const microphone = voiceButton(container);
+  microphone.click();
+  await vi.advanceTimersByTimeAsync(800);
+  await vi.waitFor(() =>
+    expect(query('.agent-chat__composer-status[data-tone="danger"]')).not.toBeNull(),
+  );
+
+  const status = query('.agent-chat__composer-status[data-tone="danger"]');
+  expect(status?.getAttribute("role")).toBeNull();
+  expect(status?.querySelector('[role="alert"]')?.textContent).toContain(
+    t("chat.composer.microphonePermissionBlocked"),
+  );
+  expect(status?.textContent).toContain(t("chat.composer.dictationStartRecovery"));
+  expect(query(".chat-send-btn--dictating")).toBeNull();
+  expect(query(".chat-send-btn--voice")).not.toBeNull();
+});
+
+it("dismisses only the current dictation failure without changing the draft", async () => {
+  openMicrophoneMock.mockRejectedValue(new DOMException("blocked", "NotAllowedError"));
+  const draft = "Keep this draft";
+  const {
+    container,
+    query,
+    textarea,
+    props: currentProps,
+  } = await mountTalk({ transcription: { ready: true } }, { draft }, true);
+  const alert = () => query('.agent-chat__composer-status [role="alert"]');
+  const failDictation = async () => {
+    voiceButton(container).click();
+    await vi.advanceTimersByTimeAsync(800);
+    await vi.waitFor(() =>
+      expect(alert()?.textContent).toContain(t("chat.composer.dictationStartRecovery")),
+    );
+  };
+
+  await failDictation();
+  const dismiss = button(alert()!, t("chat.composer.dismissVoiceInputError"));
+  dismiss.focus();
+  renderComposerInto(container, {
+    ...currentProps,
+    runStatus: {
+      phase: "done",
+      runId: "run-1",
+      sessionKey: currentProps.sessionKey,
+      occurredAt: 1,
+    },
+  });
+  expect(document.activeElement).toBe(dismiss);
+  dismiss.click();
+  await vi.waitFor(() => expect(alert()).toBeNull());
+  expect(textarea.value).toBe(draft);
+
+  await failDictation();
+  expect(openMicrophoneMock).toHaveBeenCalledTimes(2);
+  const status = alert();
+  const pending = t("chat.queue.connectionPending");
+  renderComposerInto(container, {
+    ...currentProps,
+    disabledReason: pending,
+    disabledReasonExpandable: true,
+  });
+  expect(alert()).toBe(status);
+  expect(status?.textContent).toBe(pending);
+  expect(status?.classList.contains("agent-chat__composer-status-band--wrap")).toBe(false);
+  expect(status?.querySelector("button")).toBeNull();
+
+  renderComposerInto(container, { ...currentProps, disabledReason: "Preparing workspace…" });
+  expect(alert()).toBe(status);
+  expect(status?.textContent).toBe("Preparing workspace…");
+  expect(status?.classList.contains("agent-chat__composer-status-band--wrap")).toBe(false);
+
+  renderComposerInto(container, currentProps);
+  expect(alert()).toBe(status);
+  expect(status?.textContent).toContain(t("chat.composer.dictationStartRecovery"));
+  const restoredDismiss = button(status!, t("chat.composer.dismissVoiceInputError"));
+  restoredDismiss.focus();
+  expect(document.activeElement).toBe(restoredDismiss);
+  restoredDismiss.click();
+  await vi.waitFor(() => expect(alert()).toBeNull());
+  expect(textarea.value).toBe(draft);
+});
+
+it("keeps every concurrent gateway question reachable", async () => {
+  const { query } = renderComposer({
+    sessionKey: "queue-test",
+    gatewayQuestionPrompts: [
+      questionPrompt("question-1", "First prompt"),
+      questionPrompt("question-2", "Second prompt"),
+    ],
+  });
+
+  const panel = query<ChatQuestionCard>("openclaw-chat-question-card")!;
+  expect(panel.props!.model.questions[0]?.question).toBe("First prompt");
+  expect(panel.props!.model.requestPosition).toEqual({ current: 1, total: 2 });
+
+  panel.props!.onNextRequest?.();
+  await waitForSolid(() => {
+    const nextPanel = query<ChatQuestionCard>("openclaw-chat-question-card")!;
+    expect(nextPanel.props!.model.questions[0]?.question).toBe("Second prompt");
+    expect(nextPanel.props!.model.requestPosition).toEqual({ current: 2, total: 2 });
   });
 });
 
-describe("side result render", () => {
-  it("renders, dismisses, and styles BTW side results outside transcript history", () => {
-    const container = document.createElement("div");
-    const onDismissSideResult = vi.fn();
-
-    render(
-      renderSideResult(
-        {
-          kind: "btw",
-          runId: "btw-run-1",
-          sessionKey: "main",
-          question: "what changed?",
-          text: "The web UI now renders **BTW** separately.",
-          isError: false,
-          ts: 2,
-        },
-        onDismissSideResult,
-      ),
-      container,
-    );
-
-    const sideResult = container.querySelector<HTMLElement>(".chat-side-result");
-    expect(sideResult).toBeInstanceOf(HTMLElement);
-    expect([...sideResult!.classList]).toEqual(["chat-side-result"]);
-    expect(sideResult!.getAttribute("aria-label")).toBe("BTW side result");
-    expect(sideResult!.querySelector(".chat-side-result__label")?.textContent).toBe("BTW");
-    expect(sideResult!.querySelector(".chat-side-result__meta")?.textContent).toBe(
-      "Not saved to chat history",
-    );
-    expect(sideResult!.querySelector(".chat-side-result__question")?.textContent).toBe(
-      "what changed?",
-    );
-    expect(
-      sideResult!
-        .querySelector(".chat-side-result__body")
-        ?.textContent?.trim()
-        .replaceAll("**", ""),
-    ).toBe("The web UI now renders BTW separately.");
-
-    const button = container.querySelector<HTMLButtonElement>(".chat-side-result__dismiss");
-    expect(button).toBeInstanceOf(HTMLButtonElement);
-    if (!(button instanceof HTMLButtonElement)) {
-      throw new Error("Expected side result dismiss button");
-    }
-    button.click();
-    expect(onDismissSideResult).toHaveBeenCalledTimes(1);
-
-    render(
-      renderSideResult({
-        kind: "btw",
-        runId: "btw-run-3",
-        sessionKey: "main",
-        question: "what failed?",
-        text: "The side question could not be answered.",
-        isError: true,
-        ts: 4,
-      }),
-      container,
-    );
-
-    const errorResult = container.querySelector<HTMLElement>(".chat-side-result--error");
-    expect(errorResult).toBeInstanceOf(HTMLElement);
-    expect([...errorResult!.classList]).toEqual(["chat-side-result", "chat-side-result--error"]);
+it("keeps fallback status in the composer without a compaction overlay", () => {
+  vi.spyOn(Date, "now").mockReturnValue(1_000);
+  const { query } = renderComposer({
+    fallbackStatus: {
+      selected: "fireworks/minimax-m2p5",
+      active: "deepinfra/moonshotai/Kimi-K2.5",
+      attempts: ["fireworks/minimax-m2p5: rate limit"],
+      occurredAt: 900,
+    },
   });
+  expect(query(".compaction-indicator--active, .chat-compaction")).toBeNull();
+  // Localized text and accessible details belong to chat-composer-status.test.tsx.
+  expect(query(".compaction-indicator--fallback")).not.toBeNull();
 });
